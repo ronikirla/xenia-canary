@@ -34,16 +34,33 @@ class XTimer : public XObject {
                     uint32_t routine_arg, bool resume);
   X_STATUS Cancel();
 
+  bool Save(ByteStream* stream) override;
+  static object_ref<XTimer> Restore(KernelState* kernel_state,
+                                    ByteStream* stream);
+  // Arms a timer recreated by Restore once the restored memory and guest
+  // threads are in place (called by Emulator after restoring state).
+  void ArmRestoredTimer();
+
  protected:
   xe::threading::WaitHandle* GetWaitHandle() override { return timer_.get(); }
 
  private:
+  X_STATUS SetTimerInternal(int64_t due_time, uint32_t period_ms,
+                            uint32_t routine, uint32_t routine_arg,
+                            bool resume, XThread* callback_thread);
+
   std::unique_ptr<xe::threading::Timer> timer_;
   std::mutex timer_lock_;
 
+  uint32_t timer_type_ = 0;
+  bool is_set_ = false;
+  int64_t due_time_ = 0;
+  uint32_t period_ms_ = 0;
   XThread* callback_thread_ = nullptr;
   uint32_t callback_routine_ = 0;
   uint32_t callback_routine_arg_ = 0;
+  uint32_t restored_callback_thread_handle_ = 0;
+  bool restore_pending_arm_ = false;
 };
 
 }  // namespace kernel

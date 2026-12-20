@@ -145,7 +145,9 @@ void XEvent::Clear() { event_->Reset(); }
 
 bool XEvent::Save(ByteStream* stream) {
   XELOGD("XEvent {:08X} ({})", handle(), manual_reset_ ? "manual" : "auto");
-  SaveObject(stream);
+  if (!event_ || !SaveObject(stream)) {
+    return false;
+  }
 
   bool signaled = true;
   auto result =
@@ -155,7 +157,7 @@ bool XEvent::Save(ByteStream* stream) {
   } else if (result == xe::threading::WaitResult::kTimeout) {
     signaled = false;
   } else {
-    assert_always();
+    return false;
   }
 
   if (signaled) {
@@ -166,7 +168,7 @@ bool XEvent::Save(ByteStream* stream) {
   stream->Write<bool>(signaled);
   stream->Write<bool>(manual_reset_);
 
-  return true;
+  return !stream->has_error();
 }
 
 object_ref<XEvent> XEvent::Restore(KernelState* kernel_state,
@@ -174,16 +176,26 @@ object_ref<XEvent> XEvent::Restore(KernelState* kernel_state,
   auto evt = new XEvent(nullptr);
   evt->kernel_state_ = kernel_state;
 
-  evt->RestoreObject(stream);
+  if (!evt->RestoreObject(stream)) {
+    delete evt;
+    return nullptr;
+  }
   bool signaled = stream->Read<bool>();
   evt->manual_reset_ = stream->Read<bool>();
+  if (stream->has_error()) {
+    evt->AbortRestore();
+    return nullptr;
+  }
 
   if (evt->manual_reset_) {
     evt->event_ = xe::threading::Event::CreateManualResetEvent(false);
   } else {
     evt->event_ = xe::threading::Event::CreateAutoResetEvent(false);
   }
-  assert_not_null(evt->event_);
+  if (!evt->event_) {
+    evt->AbortRestore();
+    return nullptr;
+  }
 
   if (signaled) {
     evt->event_->Set();

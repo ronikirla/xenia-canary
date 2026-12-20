@@ -131,6 +131,16 @@ class Processor {
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
 
+  // Restores execution state after a save-state capture that stepped guest
+  // threads to safe points. The threads themselves are resumed by Emulator.
+  void OnSaveStateFinished();
+
+  // Save-state safe-point parking support: checks whether a guest thread is
+  // parked inside a temporary breakpoint handler, and lets it continue
+  // execution (to the next safe point step or normal resumed execution).
+  bool IsThreadParkedForSaveState(uint32_t thread_id);
+  void ReleaseSaveStatePark(uint32_t thread_id);
+
   // Returns a list of debugger info for all threads that have ever existed.
   // This is the preferred way to sample thread state vs. attempting to ask
   // the kernel.
@@ -205,8 +215,8 @@ class Processor {
   // TODO(benvanik): hide.
   void OnThreadCreated(uint32_t handle, ThreadState* thread_state,
                        Thread* thread);
-  void OnThreadExit(uint32_t thread_id);
-  void OnThreadDestroyed(uint32_t thread_id);
+  void OnThreadExit(uint32_t thread_id, Thread* thread = nullptr);
+  void OnThreadDestroyed(uint32_t thread_id, Thread* thread = nullptr);
   void OnThreadEnteringWait(uint32_t thread_id);
   void OnThreadLeavingWait(uint32_t thread_id);
 

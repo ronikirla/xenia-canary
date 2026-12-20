@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -59,6 +60,9 @@ class Window;
 namespace xe {
 
 constexpr fourcc_t kEmulatorSaveSignature = make_fourcc("XSAV");
+constexpr fourcc_t kEmulatorSaveTrailerSignature = make_fourcc("VASX");
+// Version of the emulator save state container layout (header and trailer).
+constexpr uint32_t kEmulatorSaveFormatVersion = 1;
 static constexpr std::string_view kDefaultGameSymbolicLink = "GAME:";
 static constexpr std::string_view kDefaultPartitionSymbolicLink = "D:";
 static constexpr std::string_view kDefaultUpdateSymbolicLink = "UPDATE:";
@@ -340,9 +344,20 @@ class Emulator {
 
   void Pause();
   void Resume();
-  bool is_paused() const { return paused_; }
-  bool SaveToFile(const std::filesystem::path& path);
-  bool RestoreFromFile(const std::filesystem::path& path);
+  bool is_paused() const { return paused_.load(); }
+  // Whether the active GPU backend, platform and current execution state allow
+  // saving and loading states at all. If not, out_reason describes why.
+  bool IsSaveStateSupported(std::string* out_reason = nullptr) const;
+  // Whether saving/loading is currently available for the open title.
+  bool CanSaveState(std::string* out_reason = nullptr) const;
+  bool CanRestoreState(std::string* out_reason = nullptr) const;
+  bool IsRestoreInProgress() const { return restoring_.load(); }
+  // Saves/restores the complete emulator state for the running title to/from a
+  // file. On failure returns false and fills out_error (if provided).
+  bool SaveToFile(const std::filesystem::path& path,
+                  std::string* out_error = nullptr);
+  bool RestoreFromFile(const std::filesystem::path& path,
+                       std::string* out_error = nullptr);
 
   // The game can request another title to be loaded.
   const std::filesystem::path GetNewDiscPath(std::string window_message = "");
@@ -410,6 +425,7 @@ class Emulator {
   // SIZE_MAX if not currently in the game config load callback loop.
   size_t game_config_load_callback_loop_next_index_ = SIZE_MAX;
 
+  std::mutex main_thread_mutex_;
   kernel::object_ref<kernel::XThread> main_thread_;
   kernel::object_ref<kernel::XHostThread> plugin_loader_thread_;
   std::optional<uint32_t> title_id_;  // Currently running title ID
@@ -420,8 +436,8 @@ class Emulator {
       threading::Event::CreateManualResetEvent(false);
   std::unique_ptr<kernel::util::GameInfoDatabase> game_info_database_;
 
-  bool paused_;
-  bool restoring_;
+  std::atomic<bool> paused_{false};
+  std::atomic<bool> restoring_{false};
   threading::Fence restore_fence_;  // Fired on restore finish.
 };
 

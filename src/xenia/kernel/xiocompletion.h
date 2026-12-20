@@ -39,6 +39,10 @@ class XIOCompletion : public XObject {
   // timeout waits forever.
   bool WaitForNotification(const uint64_t* timeout, IONotification* notify);
 
+  bool Save(ByteStream* stream) override;
+  static object_ref<XIOCompletion> Restore(KernelState* kernel_state,
+                                           ByteStream* stream);
+
  private:
   static constexpr uint32_t kMaxNotifications = 1024;
 

@@ -35,7 +35,7 @@ bool XSymbolicLink::Save(ByteStream* stream) {
   }
   stream->Write(path_);
   stream->Write(target_);
-  return true;
+  return !stream->has_error();
 }
 
 object_ref<XSymbolicLink> XSymbolicLink::Restore(KernelState* kernel_state,
@@ -49,6 +49,10 @@ object_ref<XSymbolicLink> XSymbolicLink::Restore(KernelState* kernel_state,
 
   auto path = stream->Read<std::string>();
   auto target = stream->Read<std::string>();
+  if (stream->has_error()) {
+    symlink->AbortRestore();
+    return nullptr;
+  }
   symlink->Initialize(path, target);
 
   return object_ref<XSymbolicLink>(symlink);

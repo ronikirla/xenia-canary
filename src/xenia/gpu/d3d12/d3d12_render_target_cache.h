@@ -98,6 +98,13 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   // Returns true if any downloads were submitted to the command processor.
   bool InitializeTraceSubmitDownloads();
   void InitializeTraceCompleteDownloads();
+  // Save-state EDRAM snapshot download. Submit queues the copy on the deferred
+  // command list of the current submission; Complete maps the downloaded data
+  // (call after awaiting the submission), invokes the callback and releases
+  // the readback buffer.
+  bool SubmitEdramSnapshotDownload();
+  void CompleteEdramSnapshotDownload(
+      const std::function<void(const void*, size_t)>& callback);
   void RestoreEdramSnapshot(const void* snapshot, size_t size_bytes);
 
   // For host render targets.

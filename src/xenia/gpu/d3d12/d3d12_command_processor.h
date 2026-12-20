@@ -80,6 +80,17 @@ class D3D12CommandProcessor final : public CommandProcessor {
 
   void RestoreEdramSnapshot(const void* snapshot, size_t size_bytes) override;
 
+  bool SupportsSaveState() const override { return true; }
+  bool SupportsSaveStateEdramSnapshot() const override {
+    return render_target_cache_ && !render_target_cache_->IsDrawResolutionScaled();
+  }
+  SaveStateBackend GetSaveStateBackend() const override;
+  uint32_t GetSaveStateEdramTileCount() const override;
+  uint32_t GetSaveStateDrawResolutionScaleX() const override;
+  uint32_t GetSaveStateDrawResolutionScaleY() const override;
+  bool Save(ByteStream* stream) override;
+  bool Restore(ByteStream* stream) override;
+
   void PollCompletedSubmission() override;
 
   ui::d3d12::D3D12Provider& GetD3D12Provider() const {
@@ -452,6 +463,9 @@ class D3D12CommandProcessor final : public CommandProcessor {
   }
   // Need to await submission completion before calling.
   void ClearCommandAllocatorCache();
+  // Clears all host-side GPU caches and transient resources derived from
+  // guest memory/EDRAM. Must be awaited before calling.
+  void ClearHostCachesNow();
 
   // Request descriptors and automatically rebind the descriptor heap on the
   // draw command list. Refer to D3D12DescriptorHeapPool::Request for partial /

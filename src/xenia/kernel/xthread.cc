@@ -9,6 +9,8 @@
 
 #include "xenia/kernel/xthread.h"
 
+#include <algorithm>
+
 #if !XE_PLATFORM_WIN32
 #include <signal.h>
 #endif
@@ -79,24 +81,26 @@ XThread::XThread(KernelState* kernel_state, uint32_t stack_size,
 }
 
 XThread::~XThread() {
-  // Unregister first to prevent lookups while deleting.
-  kernel_state_->UnregisterThread(this);
+  if (kernel_state_) {
+    // Unregister first to prevent lookups while deleting.
+    kernel_state_->UnregisterThread(this);
 
-  // Notify processor of our impending destruction.
-  emulator()->processor()->OnThreadDestroyed(thread_id_);
+    // Notify processor of our impending destruction.
+    if (emulator() && emulator()->processor()) {
+      emulator()->processor()->OnThreadDestroyed(thread_id_, this);
+    }
+  }
 
   thread_.reset();
 
   if (thread_state_) {
     delete thread_state_;
+    thread_state_ = nullptr;
   }
-  kernel_state()->memory()->SystemHeapFree(tls_dynamic_address_);
-  kernel_state()->memory()->SystemHeapFree(pcr_address_);
-  FreeStack();
-
-  if (thread_) {
-    // TODO(benvanik): platform kill
-    XELOGE("Thread disposed without exiting");
+  if (kernel_state_) {
+    kernel_state()->memory()->SystemHeapFree(tls_dynamic_address_);
+    kernel_state()->memory()->SystemHeapFree(pcr_address_);
+    FreeStack();
   }
 }
 
@@ -530,7 +534,7 @@ X_STATUS XThread::Exit(int exit_code) {
   kernel_state()->OnThreadExit(this);
 
   // Notify processor of our exit.
-  emulator()->processor()->OnThreadExit(thread_id_);
+  emulator()->processor()->OnThreadExit(thread_id_, this);
 
   // NOTE: unless PlatformExit fails, expect it to never return!
   current_xthread_tls_ = nullptr;
@@ -558,14 +562,16 @@ X_STATUS XThread::Terminate(int exit_code) {
   thread->exit_status = exit_code;
 
   // Notify processor of our exit.
-  emulator()->processor()->OnThreadExit(thread_id_);
+  emulator()->processor()->OnThreadExit(thread_id_, this);
 
   running_ = false;
   if (XThread::IsInThread(this)) {
     ReleaseHandle();
     xe::threading::Thread::Exit(exit_code);
   } else {
-    thread_->Terminate(exit_code);
+    if (thread_) {
+      thread_->Terminate(exit_code);
+    }
     ReleaseHandle();
   }
 
@@ -924,6 +930,12 @@ uint32_t XThread::start_address() {
 }
 
 X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
+  if (!thread_) {
+    if (out_suspend_count) {
+      *out_suspend_count = 0;
+    }
+    return X_STATUS_UNSUCCESSFUL;
+  }
   auto guest_thread = guest_object<X_KTHREAD>();
   uint32_t unused_host_suspend_count = 0;
 
@@ -975,6 +987,12 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
 }
 
 X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
+  if (!thread_) {
+    if (out_suspend_count) {
+      *out_suspend_count = 0;
+    }
+    return X_STATUS_UNSUCCESSFUL;
+  }
   // this normally holds the apc lock for the thread, because it queues a kernel
   // mode apc that does the actual suspension
 
@@ -1079,10 +1097,13 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
 
 struct ThreadSavedState {
   uint32_t thread_id;
-  bool is_main_thread;  // Is this the main thread?
-  bool is_running;
+  uint8_t is_main_thread;
+  uint8_t is_running;
+  uint8_t has_host_thread;
+  uint8_t has_thread_state;
+  uint8_t terminated;
+  uint8_t reserved_[3];
 
-  uint32_t apc_head;
   uint32_t tls_static_address;
   uint32_t tls_dynamic_address;
   uint32_t tls_total_size;
@@ -1092,7 +1113,14 @@ struct ThreadSavedState {
   uint32_t stack_alloc_base;  // Allocation address
   uint32_t stack_alloc_size;  // Allocation size
 
-  // Context (invalid if not running)
+  XThread::CreationParams creation_params;
+  int32_t priority;
+  int32_t base_priority;
+  int32_t boost_amount;
+  uint64_t quantum_start_ms;
+
+  // CPU state, valid when has_thread_state is set (pc is only meaningful for
+  // running threads).
   struct {
     uint64_t lr;
     uint64_t ctr;
@@ -1105,9 +1133,139 @@ struct ThreadSavedState {
     uint8_t xer_ov;
     uint8_t xer_so;
     uint8_t vscr_sat;
+    uint8_t xer_count;
+    uint8_t pad_[3];
+    uint32_t vrsave;
+    uint64_t msr;
+    vec128_t vscr_vec;
     uint32_t pc;
   } context;
 };
+
+bool XThread::PrepareSaveState(std::string* out_error) {
+  save_state_parked_ = false;
+  save_state_pc_ = 0;
+  parked_in_save_state_loop_ = false;
+  if (!guest_thread_) {
+    return true;
+  }
+  if (!running_) {
+    save_state_parked_ = true;
+    return true;
+  }
+  if (!thread_state_) {
+    if (out_error) {
+      *out_error = fmt::format(
+          "Guest thread {:08X} has no CPU state to save.", handle());
+    }
+    return false;
+  }
+  uint32_t pc = emulator()->processor()->StepToGuestSafePoint(thread_id_);
+  parked_in_save_state_loop_ =
+      emulator()->processor()->IsThreadParkedForSaveState(thread_id_);
+  if (!pc) {
+    if (out_error) {
+      *out_error = fmt::format(
+          "Could not move guest thread {:08X} \"{}\" to a guest safe point.",
+          handle(), thread_name_);
+    }
+    return false;
+  }
+  save_state_pc_ = pc;
+  save_state_parked_ = true;
+  return true;
+}
+
+void XThread::ClearPreparedSaveState() {
+  save_state_parked_ = false;
+  save_state_pc_ = 0;
+}
+
+void XThread::DetachGuestAllocations() {
+  DetachGuestObjectAllocation();
+  tls_static_address_ = 0;
+  tls_dynamic_address_ = 0;
+  tls_total_size_ = 0;
+  pcr_address_ = 0;
+  stack_alloc_base_ = 0;
+  stack_alloc_size_ = 0;
+  stack_base_ = 0;
+  stack_limit_ = 0;
+}
+
+void XThread::FixupRestoredPCRAfterMemoryRestore() {
+  if (!guest_thread_ || !kernel_state_ || !pcr_address_ || !thread_state_) {
+    return;
+  }
+  X_KPCR* pcr = memory()->TranslateVirtual<X_KPCR*>(pcr_address_);
+  pcr->host_stash = reinterpret_cast<uint64_t>(thread_state_->context());
+}
+
+void XThread::ApplyRestoredSuspendState() {
+  if (!restored_pending_start_) {
+    return;
+  }
+  restored_pending_start_ = false;
+  if (!thread_ || !guest_object()) {
+    return;
+  }
+  auto guest_thread = guest_object<X_KTHREAD>();
+  uint8_t guest_suspend_count = guest_thread->suspend_count;
+  if (guest_suspend_count == 0) {
+    thread_->Resume(nullptr);
+  } else {
+    // The host thread was created suspended with a suspend count of 1; match
+    // it to the restored guest suspend count so guest Resume/Suspend calls
+    // keep the host thread suspended for the right number of times.
+    for (uint8_t i = 1; i < guest_suspend_count; ++i) {
+      thread_->Suspend(nullptr);
+    }
+  }
+}
+
+void XThread::ResumeAfterEmulatorPause() {
+  if (!paused_by_emulator_ && !parked_in_save_state_loop_) {
+    return;
+  }
+  paused_by_emulator_ = false;
+  if (!thread_) {
+    return;
+  }
+  uint32_t target_suspend_count = 0;
+  if (guest_thread_ && guest_object()) {
+    target_suspend_count = guest_object<X_KTHREAD>()->suspend_count;
+  }
+  if (parked_in_save_state_loop_) {
+    // The thread is waiting in a temporary breakpoint handler, not in an OS
+    // suspension. Recreate the guest suspension count on the host thread if
+    // it was guest-suspended, then release it.
+    parked_in_save_state_loop_ = false;
+    for (uint32_t i = 0; i < target_suspend_count; ++i) {
+      thread_->Suspend(nullptr);
+    }
+    if (emulator() && emulator()->processor()) {
+      emulator()->processor()->ReleaseSaveStatePark(thread_id_);
+    }
+    return;
+  }
+  uint32_t previous_suspend_count = 0;
+  if (!thread_->Resume(&previous_suspend_count)) {
+    return;
+  }
+  uint32_t current_suspend_count =
+      previous_suspend_count ? previous_suspend_count - 1 : 0;
+  while (current_suspend_count < target_suspend_count) {
+    thread_->Suspend(nullptr);
+    ++current_suspend_count;
+  }
+  while (current_suspend_count > target_suspend_count) {
+    uint32_t prev = 0;
+    if (!thread_->Resume(&prev) || prev == 0) {
+      break;
+    }
+    --current_suspend_count;
+  }
+}
 
 bool XThread::Save(ByteStream* stream) {
   if (!guest_thread_) {
@@ -1119,11 +1277,20 @@ bool XThread::Save(ByteStream* stream) {
 
   uint32_t pc = 0;
   if (running_) {
-    pc = emulator()->processor()->StepToGuestSafePoint(thread_id_);
+    if (save_state_parked_) {
+      pc = save_state_pc_;
+    } else {
+      pc = emulator()->processor()->StepToGuestSafePoint(thread_id_);
+      if (!pc) {
+        XELOGE(
+            "XThread {:08X} failed to save: could not step to a safe point!",
+            handle());
+        return false;
+      }
+    }
     if (!pc) {
-      XELOGE("XThread {:08X} failed to save: could not step to a safe point!",
+      XELOGE("XThread {:08X} failed to save: invalid safe point address!",
              handle());
-      assert_always();
       return false;
     }
   }
@@ -1135,10 +1302,15 @@ bool XThread::Save(ByteStream* stream) {
   stream->Write(kThreadSaveSignature);
   stream->Write(thread_name_);
 
-  ThreadSavedState state;
+  ThreadSavedState state{};
   state.thread_id = thread_id_;
-  state.is_main_thread = main_thread_;
-  state.is_running = running_;
+  state.is_main_thread = main_thread_ ? 1 : 0;
+  state.is_running = running_ ? 1 : 0;
+  state.has_host_thread = thread_ != nullptr ? 1 : 0;
+  state.has_thread_state = thread_state_ != nullptr ? 1 : 0;
+  if (guest_object()) {
+    state.terminated = guest_object<X_KTHREAD>()->terminated ? 1 : 0;
+  }
   state.tls_static_address = tls_static_address_;
   state.tls_dynamic_address = tls_dynamic_address_;
   state.tls_total_size = tls_total_size_;
@@ -1147,9 +1319,13 @@ bool XThread::Save(ByteStream* stream) {
   state.stack_limit = stack_limit_;
   state.stack_alloc_base = stack_alloc_base_;
   state.stack_alloc_size = stack_alloc_size_;
+  state.creation_params = creation_params_;
+  state.priority = priority_;
+  state.base_priority = base_priority_;
+  state.boost_amount = boost_amount_;
+  state.quantum_start_ms = quantum_start_ms_;
 
-  if (running_) {
-    // Context information
+  if (thread_state_) {
     auto context = thread_state_->context();
     state.context.lr = context->lr;
     state.context.ctr = context->ctr;
@@ -1169,11 +1345,15 @@ bool XThread::Save(ByteStream* stream) {
     state.context.xer_ov = context->xer_ov;
     state.context.xer_so = context->xer_so;
     state.context.vscr_sat = context->vscr_sat;
+    state.context.xer_count = context->xer_count;
+    state.context.vrsave = context->vrsave;
+    state.context.msr = context->msr;
+    state.context.vscr_vec = context->vscr_vec;
     state.context.pc = pc;
   }
 
   stream->Write(&state, sizeof(ThreadSavedState));
-  return true;
+  return !stream->has_error();
 }
 
 object_ref<XThread> XThread::Restore(KernelState* kernel_state,
@@ -1184,23 +1364,49 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
   thread->kernel_state_ = kernel_state;
 
   if (!thread->RestoreObject(stream)) {
+    delete thread;
     return nullptr;
   }
 
+  auto fail_restore = [&]() {
+    // Don't free guest allocations at restored addresses through the
+    // destructor; they belong to the state being restored (or discarded).
+    thread->tls_dynamic_address_ = 0;
+    thread->pcr_address_ = 0;
+    thread->stack_alloc_base_ = 0;
+    thread->AbortRestore();
+    return object_ref<XThread>();
+  };
+
   if (stream->Read<uint32_t>() != kThreadSaveSignature) {
     XELOGE("Could not restore XThread - invalid magic!");
-    return nullptr;
+    return fail_restore();
   }
 
   XELOGD("XThread {:08X}", thread->handle());
 
   thread->thread_name_ = stream->Read<std::string>();
 
-  ThreadSavedState state;
+  ThreadSavedState state{};
   stream->Read(&state, sizeof(ThreadSavedState));
+  if (stream->has_error()) {
+    return fail_restore();
+  }
+  bool is_running = state.is_running != 0;
+  bool has_host_thread = state.has_host_thread != 0;
+  bool has_thread_state = state.has_thread_state != 0;
+  bool terminated = state.terminated != 0;
+  if ((is_running && (!has_host_thread || !has_thread_state ||
+                      state.context.pc == 0)) ||
+      (has_host_thread && !has_thread_state)) {
+    XELOGE("Could not restore XThread {:08X} - inconsistent saved state",
+           thread->handle());
+    return fail_restore();
+  }
+
   thread->thread_id_ = state.thread_id;
-  thread->main_thread_ = state.is_main_thread;
-  thread->running_ = state.is_running;
+  thread->main_thread_ = state.is_main_thread != 0;
+  thread->running_ = is_running;
   thread->tls_static_address_ = state.tls_static_address;
   thread->tls_dynamic_address_ = state.tls_dynamic_address;
   thread->tls_total_size_ = state.tls_total_size;
@@ -1209,15 +1415,21 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
   thread->stack_limit_ = state.stack_limit;
   thread->stack_alloc_base_ = state.stack_alloc_base;
   thread->stack_alloc_size_ = state.stack_alloc_size;
+  thread->creation_params_ = state.creation_params;
+  thread->priority_ = state.priority;
+  thread->base_priority_ = state.base_priority;
+  thread->boost_amount_ = state.boost_amount;
+  thread->quantum_start_ms_ = state.quantum_start_ms;
+
+  next_xthread_id_ = std::max(next_xthread_id_, state.thread_id + 1);
 
   // Register now that we know our thread ID.
   kernel_state->RegisterThread(thread);
 
-  thread->thread_state_ =
-      new cpu::ThreadState(kernel_state->processor(), thread->thread_id_,
-                           thread->stack_base_, thread->pcr_address_);
-
-  if (state.is_running) {
+  if (has_thread_state) {
+    thread->thread_state_ =
+        new cpu::ThreadState(kernel_state->processor(), thread->thread_id_,
+                             thread->stack_base_, thread->pcr_address_);
     auto context = thread->thread_state_->context();
     context->kernel_state = kernel_state;
     context->lr = state.context.lr;
@@ -1238,40 +1450,55 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
     context->xer_ov = state.context.xer_ov;
     context->xer_so = state.context.xer_so;
     context->vscr_sat = state.context.vscr_sat;
+    context->xer_count = state.context.xer_count;
+    context->vrsave = state.context.vrsave;
+    context->msr = state.context.msr;
+    context->vscr_vec = state.context.vscr_vec;
+  }
 
-    // Always retain when starting - the thread owns itself until exited.
-    thread->RetainHandle();
-
+  const bool create_host_thread =
+      is_running || (has_host_thread && !terminated);
+  if (create_host_thread) {
     xe::threading::Thread::CreationParameters params;
-    params.create_suspended = true;  // Not done restoring yet.
+    params.create_suspended = true;  // Applied after memory is restored.
     params.stack_size = 16_MiB;
     thread->thread_ = xe::threading::Thread::Create(params, [thread, state]() {
       // Set thread ID override. This is used by logging.
       xe::threading::set_current_thread_id(thread->handle());
 
       // Set name immediately, if we have one.
-      thread->thread_->set_name(thread->name());
+      if (thread->thread_) {
+        thread->thread_->set_name(thread->thread_name_);
+      }
 
       // Profiler needs to know about the thread.
-      xe::Profiler::ThreadEnter(thread->name().c_str());
+      xe::Profiler::ThreadEnter(thread->thread_name_.c_str());
 
       current_xthread_tls_ = thread;
       current_thread_ = thread;
+      cpu::ThreadState::Bind(thread->thread_state_);
 
       // Acquire any mutants
       for (auto mutant : thread->pending_mutant_acquires_) {
         uint64_t timeout = 0;
         auto status =
             mutant->Wait(0, X_KPROCESSOR_MODE::KernelMode, 0, &timeout);
-        assert_true(status == X_STATUS_SUCCESS);
+        if (status != X_STATUS_SUCCESS) {
+          XELOGE("XThread {:08X}: failed to reacquire mutant",
+                 thread->handle());
+        }
       }
       thread->pending_mutant_acquires_.clear();
 
       // Execute user code.
       thread->running_ = true;
-
-      uint32_t pc = state.context.pc;
-      thread->kernel_state_->processor()->ExecuteRaw(thread->thread_state_, pc);
+      if (state.is_running) {
+        thread->kernel_state_->processor()->ExecuteRaw(thread->thread_state_,
+                                                       state.context.pc);
+      } else {
+        thread->Execute();
+      }
+      thread->running_ = false;
 
       current_thread_ = nullptr;
       current_xthread_tls_ = nullptr;
@@ -1281,11 +1508,19 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
       // Release the self-reference to the thread.
       thread->ReleaseHandle();
     });
-    assert_not_null(thread->thread_);
+    if (!thread->thread_) {
+      XELOGE("Could not restore XThread {:08X} - failed to create thread",
+             thread->handle());
+      return fail_restore();
+    }
+
+    thread->restored_pending_start_ = true;
 
     // Notify processor we were recreated.
-    thread->emulator()->processor()->OnThreadCreated(
-        thread->handle(), thread->thread_state(), thread);
+    if (!terminated) {
+      thread->emulator()->processor()->OnThreadCreated(
+          thread->handle(), thread->thread_state(), thread);
+    }
   }
 
   return object_ref<XThread>(thread);

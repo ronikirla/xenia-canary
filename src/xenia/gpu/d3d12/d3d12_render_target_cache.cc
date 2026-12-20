@@ -1615,7 +1615,7 @@ bool D3D12RenderTargetCache::Resolve(const Memory& memory,
   return copied && cleared;
 }
 
-bool D3D12RenderTargetCache::InitializeTraceSubmitDownloads() {
+bool D3D12RenderTargetCache::SubmitEdramSnapshotDownload() {
   if (IsDrawResolutionScaled()) {
     // No 1:1 mapping.
     return false;
@@ -1651,14 +1651,17 @@ bool D3D12RenderTargetCache::InitializeTraceSubmitDownloads() {
   return true;
 }
 
-void D3D12RenderTargetCache::InitializeTraceCompleteDownloads() {
+void D3D12RenderTargetCache::CompleteEdramSnapshotDownload(
+    const std::function<void(const void*, size_t)>& callback) {
   if (!edram_snapshot_download_buffer_) {
     return;
   }
-  void* download_mapping;
+  void* download_mapping = nullptr;
   if (SUCCEEDED(edram_snapshot_download_buffer_->Map(0, nullptr,
                                                      &download_mapping))) {
-    trace_writer_.WriteEdramSnapshot(download_mapping, edram_size_bytes());
+    if (callback) {
+      callback(download_mapping, edram_size_bytes());
+    }
     D3D12_RANGE download_write_range = {};
     edram_snapshot_download_buffer_->Unmap(0, &download_write_range);
   } else {
@@ -1668,6 +1671,16 @@ void D3D12RenderTargetCache::InitializeTraceCompleteDownloads() {
   }
   edram_snapshot_download_buffer_->Release();
   edram_snapshot_download_buffer_ = nullptr;
+}
+
+bool D3D12RenderTargetCache::InitializeTraceSubmitDownloads() {
+  return SubmitEdramSnapshotDownload();
+}
+
+void D3D12RenderTargetCache::InitializeTraceCompleteDownloads() {
+  CompleteEdramSnapshotDownload([this](const void* data, size_t size) {
+    trace_writer_.WriteEdramSnapshot(data, size);
+  });
 }
 
 void D3D12RenderTargetCache::RestoreEdramSnapshot(const void* snapshot,

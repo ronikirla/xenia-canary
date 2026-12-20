@@ -73,6 +73,8 @@ KernelState::KernelState(Emulator* emulator)
   xconfig_ =
       std::make_unique<XConfig>(emulator->storage_root() / "xconfig.settings");
   nui_ = std::make_unique<NUIController>();
+  dispatch_thread_resume_event_ =
+      threading::Event::CreateAutoResetEvent(false);
 
   InitializeKernelGuestGlobals();
   kernel_version_ = KernelVersion(cvars::kernel_build_version);
@@ -96,16 +98,27 @@ KernelState::KernelState(Memory* memory, cpu::Processor* processor,
       kernel_trampoline_group_(processor->backend()) {
   assert_null(shared_kernel_state_);
   shared_kernel_state_ = this;
+  dispatch_thread_resume_event_ =
+      threading::Event::CreateAutoResetEvent(false);
   InitializeKernelGuestGlobals();
   kernel_version_ = KernelVersion(cvars::kernel_build_version);
 }
 
 KernelState::~KernelState() {
+  SuspendTimestampUpdates();
+  ke_timestamp_bundle_ptr_ = 0;
   SetExecutableModule(nullptr);
 
   if (dispatch_thread_running_) {
     dispatch_thread_running_ = false;
-    dispatch_cond_.notify_all();
+    dispatch_thread_paused_.store(false);
+    if (dispatch_thread_resume_event_) {
+      dispatch_thread_resume_event_->Set();
+    }
+    {
+      auto global_lock = global_critical_region_.Acquire();
+      dispatch_cond_.notify_all();
+    }
     dispatch_thread_->Wait(0, X_KPROCESSOR_MODE::KernelMode, 0, nullptr);
   }
 
@@ -526,8 +539,12 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
 
   uint32_t kernel_stacksize = 0;
 
-  executable_module_->GetOptHeader(XEX_HEADER_DEFAULT_STACK_SIZE,
-                                   &kernel_stacksize);
+  // Force the host-side overload: the guest-pointer overload translates
+  // guest_xex_header_, which is not valid yet during save state restore (the
+  // old title's allocations have been released and memory is restored after
+  // kernel state).
+  executable_module_->GetOptHeader<uint32_t>(XEX_HEADER_DEFAULT_STACK_SIZE,
+                                             &kernel_stacksize);
   if (kernel_stacksize) {
     kernel_stacksize = (kernel_stacksize + 4095) & 0xFFFFF000;
     if (kernel_stacksize < 0x4000) {
@@ -592,13 +609,19 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
 
           auto global_lock = global_critical_region_.AcquireDeferred();
           while (dispatch_thread_running_) {
+            if (dispatch_thread_paused_.load()) {
+              dispatch_thread_pause_fence_.Signal();
+              while (dispatch_thread_paused_.load() &&
+                     dispatch_thread_running_) {
+                threading::Wait(dispatch_thread_resume_event_.get(), false);
+              }
+              continue;
+            }
             global_lock.lock();
             if (dispatch_queue_.empty()) {
               dispatch_cond_.wait(global_lock);
-              if (!dispatch_thread_running_) {
-                global_lock.unlock();
-                break;
-              }
+              global_lock.unlock();
+              continue;
             }
             auto fn = std::move(dispatch_queue_.front());
             dispatch_queue_.pop_front();
@@ -929,8 +952,13 @@ void KernelState::InitXmpVolumePatch() {
   xmp_volume_patch_ = XmpVolumePatch::CreateForTitle(title_id(), this);
 }
 
-void KernelState::TerminateTitle() {
+void KernelState::TerminateTitle(bool close_title_content) {
   XELOGD("KernelState::TerminateTitle");
+
+  // The timestamp bundle points into title memory; stop updating it before
+  // that memory is released.
+  SuspendTimestampUpdates();
+  ke_timestamp_bundle_ptr_ = 0;
 
   if (XThread::IsInThread()) {
     // Guest requested termination (e.g. XamLoaderLaunchTitle). Only the
@@ -1072,7 +1100,9 @@ void KernelState::TerminateTitle() {
 
   terminate_notifications_.clear();
 
-  content_manager()->CloseTitleContent();
+  if (close_title_content) {
+    content_manager()->CloseTitleContent();
+  }
 
   // Unset the executable module.
   executable_module_ = nullptr;
@@ -1258,7 +1288,7 @@ void KernelState::RegisterThread(XThread* thread) {
 void KernelState::UnregisterThread(XThread* thread) {
   auto global_lock = global_critical_region_.Acquire();
   auto it = threads_by_id_.find(thread->thread_id());
-  if (it != threads_by_id_.end()) {
+  if (it != threads_by_id_.end() && it->second == thread) {
     threads_by_id_.erase(it);
   }
 }
@@ -1313,7 +1343,7 @@ void KernelState::OnThreadExit(XThread* thread) {
     }
   }
 
-  emulator()->processor()->OnThreadExit(thread->thread_id());
+  emulator()->processor()->OnThreadExit(thread->thread_id(), thread);
 }
 
 object_ref<XThread> KernelState::GetThreadByID(uint32_t thread_id) {
@@ -1520,74 +1550,192 @@ void KernelState::Dispatch(std::function<void()> fn) {
   dispatch_cond_.notify_all();
 }
 
+void KernelState::PauseDispatchThread() {
+  if (!dispatch_thread_ || !dispatch_thread_->thread() ||
+      XThread::IsInThread(dispatch_thread_.get())) {
+    return;
+  }
+  dispatch_thread_paused_.store(true);
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    dispatch_cond_.notify_all();
+  }
+  dispatch_thread_pause_fence_.Wait();
+}
+
+void KernelState::ResumeDispatchThread() {
+  if (!dispatch_thread_paused_.exchange(false)) {
+    return;
+  }
+  if (dispatch_thread_resume_event_) {
+    dispatch_thread_resume_event_->Set();
+  }
+}
+
+namespace {
+
+constexpr size_t kKernelObjectSerializationBufferSize = 1024 * 1024;
+constexpr uint32_t kMaxSerializedKernelSubObjectSize = 64 * 1024 * 1024;
+
+bool SerializeKernelSubObject(
+    const std::function<bool(ByteStream*)>& save_fn,
+    std::vector<uint8_t>& buffer, uint32_t* out_size) {
+  if (buffer.size() < kKernelObjectSerializationBufferSize) {
+    buffer.resize(kKernelObjectSerializationBufferSize);
+  }
+  ByteStream sub_stream(buffer.data(), buffer.size());
+  if (!save_fn(&sub_stream) || sub_stream.has_error()) {
+    return false;
+  }
+  *out_size = static_cast<uint32_t>(sub_stream.offset());
+  return true;
+}
+
+bool ReadKernelSubObject(ByteStream* stream, std::vector<uint8_t>& buffer) {
+  uint32_t size = stream->Read<uint32_t>();
+  if (stream->has_error() || size > kMaxSerializedKernelSubObjectSize) {
+    return false;
+  }
+  buffer.resize(size);
+  if (size) {
+    stream->Read(buffer.data(), size);
+  }
+  return !stream->has_error();
+}
+
+}  // namespace
+
 bool KernelState::Save(ByteStream* stream) {
   XELOGD("Serializing the kernel...");
   stream->Write(kKernelSaveSignature);
 
+  std::string executable_module_path =
+      executable_module_ ? executable_module_->path() : std::string();
+  stream->Write(executable_module_path);
+
+  stream->Write<uint8_t>(has_notified_startup_ ? 1 : 0);
+  stream->Write<uint8_t>(has_notified_live_startup_ ? 1 : 0);
+  stream->Write<uint8_t>(has_notified_xmp_startup_ ? 1 : 0);
+  stream->Write<uint32_t>(notification_position_);
+  stream->Write<uint32_t>(static_cast<uint32_t>(deployment_type_));
+  stream->Write<uint32_t>(quantum_timer_counter_);
+  stream->Write<uint32_t>(ke_timestamp_bundle_ptr_);
+
   // Save the object table
-  object_table_.Save(stream);
+  if (!object_table_.Save(stream)) {
+    return false;
+  }
 
-  // Write the TLS allocation bitmap
-  // We save XThreads absolutely first, as they will execute code upon save
-  // (which could modify the kernel state)
-  auto threads = object_table_.GetObjectsByType<XThread>();
-  uint32_t* num_threads_ptr =
-      reinterpret_cast<uint32_t*>(stream->data() + stream->offset());
-  stream->Write(static_cast<uint32_t>(threads.size()));
-
-  size_t num_threads = threads.size();
-  XELOGD("Serializing {} threads...", threads.size());
-  for (auto thread : threads) {
+  // Save guest threads first: they may step to a guest safe point on save
+  // (which could modify the kernel state).
+  auto threads = object_table_.GetObjectsByType<XThread>(XObject::Type::Thread);
+  std::vector<object_ref<XThread>> guest_threads;
+  guest_threads.reserve(threads.size());
+  for (const auto& thread : threads) {
     if (!thread->is_guest_thread()) {
-      // Don't save host threads. They can be reconstructed on startup.
-      num_threads--;
       continue;
     }
+    // A thread with multiple handles is returned once per handle.
+    if (std::ranges::any_of(guest_threads, [&thread](const auto& existing) {
+          return existing.get() == thread.get();
+        })) {
+      continue;
+    }
+    guest_threads.push_back(thread);
+  }
+  stream->Write<uint32_t>(static_cast<uint32_t>(guest_threads.size()));
 
-    if (!thread->Save(stream)) {
-      XELOGD("Failed to save thread \"{}\"", thread->name());
-      num_threads--;
+  XELOGD("Serializing {} threads...", guest_threads.size());
+  std::vector<uint8_t> buffer;
+  uint32_t serialized_size = 0;
+  for (const auto& thread : guest_threads) {
+    if (!SerializeKernelSubObject(
+            [&](ByteStream* sub_stream) { return thread->Save(sub_stream); },
+            buffer, &serialized_size)) {
+      XELOGE("Failed to save guest thread {:08X} \"{}\"", thread->handle(),
+             thread->name());
+      return false;
+    }
+    stream->Write<uint32_t>(serialized_size);
+    stream->Write(buffer.data(), serialized_size);
+    if (stream->has_error()) {
+      return false;
     }
   }
 
-  *num_threads_ptr = static_cast<uint32_t>(num_threads);
-
-  // Save all other objects
+  // Save all other guest objects. Modules come first (in handle order, which
+  // is the order they were loaded in) so restored modules are registered
+  // before other objects and imports can find them. Host objects and host
+  // threads are live host state and are not serialized.
   auto objects = object_table_.GetAllObjects();
-  uint32_t* num_objects_ptr =
-      reinterpret_cast<uint32_t*>(stream->data() + stream->offset());
-  stream->Write(static_cast<uint32_t>(objects.size()));
-
-  size_t num_objects = objects.size();
-  XELOGD("Serializing {} objects...", num_objects);
-  for (auto object : objects) {
-    auto prev_offset = stream->offset();
-
+  std::vector<object_ref<XObject>> module_objects;
+  std::vector<object_ref<XObject>> other_objects;
+  for (const auto& object : objects) {
     if (object->is_host_object() || object->type() == XObject::Type::Thread) {
-      // Don't save host objects or save XThreads again
-      num_objects--;
       continue;
     }
+    if (object->type() == XObject::Type::Module) {
+      module_objects.push_back(object);
+    } else {
+      other_objects.push_back(object);
+    }
+  }
+  std::vector<object_ref<XObject>> save_objects;
+  save_objects.reserve(module_objects.size() + other_objects.size());
+  save_objects.insert(save_objects.end(), module_objects.begin(),
+                      module_objects.end());
+  save_objects.insert(save_objects.end(), other_objects.begin(),
+                      other_objects.end());
+  stream->Write<uint32_t>(static_cast<uint32_t>(save_objects.size()));
 
+  XELOGD("Serializing {} objects...", save_objects.size());
+  for (const auto& object : save_objects) {
     stream->Write<uint32_t>(static_cast<uint32_t>(object->type()));
-    if (!object->Save(stream)) {
-      XELOGD("Did not save object of type {}",
-             static_cast<uint32_t>(object->type()));
-      assert_always();
-
-      // Revert backwards and overwrite if a save failed.
-      stream->set_offset(prev_offset);
-      num_objects--;
+    serialized_size = 0;
+    bool saved = SerializeKernelSubObject(
+        [&](ByteStream* sub_stream) { return object->Save(sub_stream); },
+        buffer, &serialized_size);
+    stream->Write<uint8_t>(saved ? 1 : 0);
+    if (saved) {
+      stream->Write<uint32_t>(serialized_size);
+      stream->Write(buffer.data(), serialized_size);
+    } else {
+      XELOGW("Skipping unsupported kernel object of type {} ({:08X})",
+             static_cast<uint32_t>(object->type()), object->handle());
+    }
+    if (stream->has_error()) {
+      return false;
     }
   }
 
-  *num_objects_ptr = static_cast<uint32_t>(num_objects);
-  return true;
+  return !stream->has_error();
 }
 
 // this only gets triggered once per ms at most, so fields other than tick count
 // will probably not be updated in a timely manner for guest code that uses them
+void KernelState::SuspendTimestampUpdates() {
+  timestamp_timer_.reset();
+  std::lock_guard<std::mutex> lock(timestamp_mutex_);
+  timestamp_updates_suspended_ = true;
+}
+
+void KernelState::ResumeTimestampUpdates() {
+  {
+    std::lock_guard<std::mutex> lock(timestamp_mutex_);
+    timestamp_updates_suspended_ = false;
+  }
+  if (ke_timestamp_bundle_ptr_ && !timestamp_timer_) {
+    timestamp_timer_ = xe::threading::HighResolutionTimer::CreateRepeating(
+        std::chrono::milliseconds(1),
+        [this]() { this->UpdateKeTimestampBundle(); });
+  }
+}
+
 void KernelState::UpdateKeTimestampBundle() {
+  std::lock_guard<std::mutex> lock(timestamp_mutex_);
+  if (timestamp_updates_suspended_ || !ke_timestamp_bundle_ptr_) {
+    return;
+  }
   X_TIME_STAMP_BUNDLE* lpKeTimeStampBundle =
       memory_->TranslateVirtual<X_TIME_STAMP_BUNDLE*>(ke_timestamp_bundle_ptr_);
   uint32_t uptime_ms = Clock::QueryGuestUptimeMillis();
@@ -1639,9 +1787,11 @@ uint32_t KernelState::CreateKeTimestampBundle() {
   xe::store_and_swap<uint32_t>(&lpKeTimeStampBundle->padding, 0);
 
   ke_timestamp_bundle_ptr_ = pKeTimeStampBundle;
-  timestamp_timer_ = xe::threading::HighResolutionTimer::CreateRepeating(
-      std::chrono::milliseconds(1),
-      [this]() { this->UpdateKeTimestampBundle(); });
+  if (!timestamp_updates_suspended_) {
+    timestamp_timer_ = xe::threading::HighResolutionTimer::CreateRepeating(
+        std::chrono::milliseconds(1),
+        [this]() { this->UpdateKeTimestampBundle(); });
+  }
   return pKeTimeStampBundle;
 }
 
@@ -1651,42 +1801,119 @@ bool KernelState::Restore(ByteStream* stream) {
     return false;
   }
 
+  auto executable_module_path = stream->Read<std::string>();
+  bool has_notified_startup = stream->Read<uint8_t>() != 0;
+  bool has_notified_live_startup = stream->Read<uint8_t>() != 0;
+  bool has_notified_xmp_startup = stream->Read<uint8_t>() != 0;
+  auto notification_position = stream->Read<uint32_t>();
+  auto deployment_type = stream->Read<uint32_t>();
+  auto quantum_timer_counter = stream->Read<uint32_t>();
+  auto ke_timestamp_bundle_ptr = stream->Read<uint32_t>();
+  if (stream->has_error()) {
+    return false;
+  }
+
   // Restore the object table.
   if (!object_table_.Restore(stream)) {
     return false;
   }
-
-  // TLS bitmap is now stored per-process in X_KPROCESS structures (in guest
-  // memory) Skip reading old global TLS bitmap if present in old save files
-  auto num_bitmap_entries = stream->Read<uint32_t>();
-  for (uint32_t i = 0; i < num_bitmap_entries; i++) {
-    stream->Read<uint64_t>();  // Discard old data
-  }
+  auto fail_object_restore = [this]() {
+    // Drop saved slot counts that no restored object claimed so a failed
+    // restore does not leave stale references in the guest table.
+    object_table_.FinishRestore();
+    return false;
+  };
 
   uint32_t num_threads = stream->Read<uint32_t>();
+  if (stream->has_error() || num_threads > 65536) {
+    return fail_object_restore();
+  }
   XELOGD("Loading {} threads...", num_threads);
+  std::vector<uint8_t> buffer;
   for (uint32_t i = 0; i < num_threads; i++) {
-    auto thread = XObject::Restore(this, XObject::Type::Thread, stream);
-    if (!thread) {
-      // Can't continue the restore or we risk misalignment.
-      assert_always();
-      return false;
+    if (!ReadKernelSubObject(stream, buffer)) {
+      XELOGE("Could not read guest thread {} from save state", i);
+      return fail_object_restore();
+    }
+    ByteStream sub_stream(buffer.data(), buffer.size());
+    auto thread = XObject::Restore(this, XObject::Type::Thread, &sub_stream);
+    if (!thread || sub_stream.has_error()) {
+      XELOGE("Could not restore guest thread {}", i);
+      return fail_object_restore();
     }
   }
 
   uint32_t num_objects = stream->Read<uint32_t>();
+  if (stream->has_error() || num_objects > (1u << 20)) {
+    return fail_object_restore();
+  }
   XELOGD("Loading {} objects...", num_objects);
   for (uint32_t i = 0; i < num_objects; i++) {
     uint32_t type = stream->Read<uint32_t>();
-
-    auto obj = XObject::Restore(this, XObject::Type(type), stream);
-    if (!obj) {
-      // Can't continue the restore or we risk misalignment.
-      assert_always();
-      return false;
+    uint8_t saved = stream->Read<uint8_t>();
+    if (stream->has_error()) {
+      return fail_object_restore();
+    }
+    if (!saved) {
+      XELOGW("Skipping unsupported kernel object of type {} from save state",
+             type);
+      continue;
+    }
+    if (type > static_cast<uint32_t>(XObject::Type::Device)) {
+      XELOGE("Invalid kernel object type {} in save state", type);
+      return fail_object_restore();
+    }
+    if (!ReadKernelSubObject(stream, buffer)) {
+      XELOGE("Could not read kernel object of type {} from save state", type);
+      return fail_object_restore();
+    }
+    ByteStream sub_stream(buffer.data(), buffer.size());
+    auto obj = XObject::Restore(this, XObject::Type(type), &sub_stream);
+    if (!obj || sub_stream.has_error()) {
+      XELOGE("Could not restore kernel object of type {}", type);
+      return fail_object_restore();
     }
   }
 
+  // Drop handle references for objects that were skipped during save.
+  object_table_.FinishRestore();
+
+  has_notified_startup_ = has_notified_startup;
+  has_notified_live_startup_ = has_notified_live_startup;
+  has_notified_xmp_startup_ = has_notified_xmp_startup;
+  notification_position_ = notification_position;
+  deployment_type_ = static_cast<XDeploymentType>(deployment_type);
+  quantum_timer_counter_ = quantum_timer_counter;
+
+  ke_timestamp_bundle_ptr_ = ke_timestamp_bundle_ptr;
+  if (ke_timestamp_bundle_ptr_ && !timestamp_timer_ &&
+      !timestamp_updates_suspended_) {
+    timestamp_timer_ = xe::threading::HighResolutionTimer::CreateRepeating(
+        std::chrono::milliseconds(1),
+        [this]() { this->UpdateKeTimestampBundle(); });
+  }
+
+  if (!executable_module_path.empty()) {
+    object_ref<UserModule> executable_module;
+    for (const auto& module : user_modules_) {
+      if (module->path() == executable_module_path) {
+        executable_module = module;
+        break;
+      }
+    }
+    if (!executable_module) {
+      XELOGE("Could not find restored executable module {}",
+             executable_module_path);
+      object_table_.FinishRestore();
+      return false;
+    }
+    SetExecutableModule(executable_module);
+  }
+
+  if (stream->has_error()) {
+    object_table_.FinishRestore();
+    return false;
+  }
   return true;
 }
 

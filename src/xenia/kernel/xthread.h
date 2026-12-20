@@ -518,6 +518,31 @@ class XThread : public XObject, public cpu::Thread {
   static object_ref<XThread> Restore(KernelState* kernel_state,
                                      ByteStream* stream);
 
+  // Moves a running guest thread to a guest safe point before saving. Must be
+  // called while the emulator is paused. On failure, out_error describes why.
+  bool PrepareSaveState(std::string* out_error);
+  void ClearPreparedSaveState();
+  // Restores guest-visible pointers after the saved memory has been loaded and
+  // starts restored host threads according to their restored guest state.
+  void FixupRestoredPCRAfterMemoryRestore();
+  void ApplyRestoredSuspendState();
+  // Resumes the host thread suspended by Emulator::Pause and restores the
+  // host/guest suspend count invariant for guest threads.
+  void ResumeAfterEmulatorPause();
+  // Drops references to guest allocations that are about to be released with
+  // the rest of the title memory, so a later destructor won't free them again.
+  void DetachGuestAllocations();
+
+  // Whether Emulator::Pause suspended this thread's host thread and must
+  // resume it in Emulator::Resume.
+  bool paused_by_emulator() const { return paused_by_emulator_; }
+  void set_paused_by_emulator(bool paused) { paused_by_emulator_ = paused; }
+  // Whether the thread is stopped inside a temporary save-state breakpoint
+  // handler waiting to be released.
+  bool parked_in_save_state_loop() const {
+    return parked_in_save_state_loop_;
+  }
+
   // Internal - do not use.
   void AcquireMutantOnStartup(object_ref<XMutant> mutant) {
     pending_mutant_acquires_.push_back(mutant);
@@ -572,6 +597,13 @@ class XThread : public XObject, public cpu::Thread {
 #endif
 
   std::mutex thread_lock_;
+
+ private:
+  uint32_t save_state_pc_ = 0;
+  bool save_state_parked_ = false;
+  bool parked_in_save_state_loop_ = false;
+  bool paused_by_emulator_ = false;
+  bool restored_pending_start_ = false;
 };
 
 class XHostThread : public XThread {

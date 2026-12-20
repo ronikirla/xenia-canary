@@ -25,6 +25,10 @@ XModule::XModule(KernelState* kernel_state, ModuleType module_type,
       module_type_(module_type),
       processor_module_(nullptr),
       hmodule_ptr_(0) {
+  if (!kernel_state) {
+    // Restore path: the handle and loader data are restored from the stream.
+    return;
+  }
   // Loader data (HMODULE)
   hmodule_ptr_ = memory()->SystemHeapAlloc(sizeof(X_LDR_DATA_TABLE_ENTRY));
 
@@ -35,10 +39,15 @@ XModule::XModule(KernelState* kernel_state, ModuleType module_type,
 }
 
 XModule::~XModule() {
+  if (!kernel_state_) {
+    return;
+  }
   kernel_state_->UnregisterModule(this);
 
   // Destroy the loader data.
-  memory()->SystemHeapFree(hmodule_ptr_);
+  if (hmodule_ptr_) {
+    memory()->SystemHeapFree(hmodule_ptr_);
+  }
 }
 
 bool XModule::Matches(const std::string_view name) const {
@@ -80,37 +89,29 @@ uint32_t XModule::GetHandleFromHModule(void* hmodule) {
 bool XModule::Save(ByteStream* stream) {
   XELOGD("XModule {:08X} ({})", handle(), path());
 
+  if (!SaveObject(stream)) {
+    return false;
+  }
+
   stream->Write(kModuleSaveSignature);
 
   stream->Write(path());
   stream->Write(hmodule_ptr_);
 
-  if (!SaveObject(stream)) {
-    return false;
-  }
-
-  return true;
+  return !stream->has_error();
 }
 
 object_ref<XModule> XModule::Restore(KernelState* kernel_state,
                                      ByteStream* stream) {
-  if (stream->Read<uint32_t>() != kModuleSaveSignature) {
-    return nullptr;
-  }
-
-  auto path = stream->Read<std::string>();
-  auto hmodule_ptr = stream->Read<uint32_t>();
-
-  // Can only save user modules at the moment, so just redirect.
-  // TODO: Find a way to call RestoreObject here before UserModule::Restore.
-  auto module = UserModule::Restore(kernel_state, stream, path);
+  // XModule::Save writes SaveObject first, followed by the module loader
+  // fields, which UserModule::Restore reads and validates.
+  auto module = UserModule::Restore(kernel_state, stream);
   if (!module) {
     return nullptr;
   }
 
   XELOGD("XModule {:08X} ({})", module->handle(), module->path());
 
-  module->hmodule_ptr_ = hmodule_ptr;
   return module;
 }
 

@@ -114,8 +114,7 @@ class UserModule : public XModule {
 
   bool Save(ByteStream* stream) override;
   static object_ref<UserModule> Restore(KernelState* kernel_state,
-                                        ByteStream* stream,
-                                        const std::string_view path);
+                                        ByteStream* stream);
 
   // TODO(Gliniak): This shouldn't be required. It is used for initial DLL
   // initialization. Which should happen on main thread before main execution

@@ -42,6 +42,7 @@
 #include "xenia/hid/input_system.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/title_id_utils.h"
+#include "xenia/kernel/xtimer.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/xam/achievement_manager.h"
 #include "xenia/kernel/xam/xam_module.h"
@@ -392,8 +393,16 @@ X_STATUS Emulator::TerminateTitle() {
   }
 
   // Destroying the main thread frees its stack and TLS, so it must happen
-  // before the title memory is released.
-  main_thread_.reset();
+  // before the title memory is released. If another thread is still holding a
+  // reference to it while waiting for it to exit, drop those guest allocations
+  // through the title memory release instead.
+  {
+    std::lock_guard<std::mutex> lock(main_thread_mutex_);
+    if (main_thread_) {
+      main_thread_->DetachGuestAllocations();
+    }
+    main_thread_.reset();
+  }
 
   // Release everything the title allocated, keeping the memory of host threads
   // created while it was running.
@@ -1235,10 +1244,20 @@ void Emulator::Pause() {
     return;
   }
   paused_ = true;
-
-  // Don't hold the lock on this (so any waits follow through)
-  graphics_system_->Pause();
-  audio_system_->Pause();
+  // Park the GPU worker first while every other subsystem (vblank interrupts,
+  // audio callbacks, guest CPU threads) is still running, so in-flight PM4
+  // waits can complete. Park the remaining workers only afterwards.
+  if (graphics_system_) {
+    graphics_system_->Pause();
+  }
+  if (audio_system_) {
+    audio_system_->Pause();
+  }
+  // Park the dispatch worker between callbacks while guest threads still run,
+  // so it never has to be suspended in the middle of guest code.
+  if (kernel_state_) {
+    kernel_state_->PauseDispatchThread();
+  }
 
   auto lock = global_critical_region::AcquireDirect();
   auto threads =
@@ -1253,8 +1272,10 @@ void Emulator::Pause() {
       continue;
     }
 
-    if (thread->is_running()) {
+    if (thread->is_running() && thread->thread() &&
+        !thread->paused_by_emulator()) {
       thread->thread()->Suspend(nullptr);
+      thread->set_paused_by_emulator(true);
     }
   }
 
@@ -1268,122 +1289,488 @@ void Emulator::Resume() {
   paused_ = false;
   XELOGD("! EMULATOR RESUMED !");
 
-  graphics_system_->Resume();
-  audio_system_->Resume();
+  if (graphics_system_) {
+    graphics_system_->Resume();
+  }
+  if (audio_system_) {
+    audio_system_->Resume();
+  }
 
   auto threads =
       kernel_state()->object_table()->GetObjectsByType<kernel::XThread>(
           kernel::XObject::Type::Thread);
   for (auto thread : threads) {
-    if (!thread->can_debugger_suspend()) {
-      // Don't pause host threads.
-      continue;
-    }
-
-    if (!thread->is_running()) {
-      thread->thread()->Resume(nullptr);
-    }
+    thread->ResumeAfterEmulatorPause();
+  }
+  if (kernel_state_) {
+    kernel_state_->ResumeDispatchThread();
   }
 }
 
-bool Emulator::SaveToFile(const std::filesystem::path& path) {
-  Pause();
+namespace {
 
-  filesystem::CreateEmptyFile(path);
-  auto map = MappedMemory::Open(path, MappedMemory::Mode::kReadWrite, 0, 2_GiB);
-  if (!map) {
+struct SaveStateHeader {
+  uint32_t format_version = 0;
+  std::string build_commit;
+  bool has_title_id = false;
+  uint32_t title_id = 0;
+  std::string title_version;
+  uint32_t gpu_backend = 0;
+  uint32_t edram_tile_count = 0;
+  uint32_t draw_resolution_scale_x = 1;
+  uint32_t draw_resolution_scale_y = 1;
+  uint8_t has_edram_snapshot = 0;
+};
+
+void WriteSaveStateHeader(ByteStream* stream, const SaveStateHeader& header) {
+  stream->Write(kEmulatorSaveSignature);
+  stream->Write<uint32_t>(header.format_version);
+  stream->Write(header.build_commit);
+  stream->Write<uint8_t>(header.has_title_id ? 1 : 0);
+  stream->Write<uint32_t>(header.title_id);
+  stream->Write(header.title_version);
+  stream->Write<uint32_t>(header.gpu_backend);
+  stream->Write<uint32_t>(header.edram_tile_count);
+  stream->Write<uint32_t>(header.draw_resolution_scale_x);
+  stream->Write<uint32_t>(header.draw_resolution_scale_y);
+  stream->Write<uint8_t>(header.has_edram_snapshot);
+}
+
+bool ReadSaveStateHeader(ByteStream* stream, SaveStateHeader* header) {
+  if (stream->Read<uint32_t>() != kEmulatorSaveSignature) {
     return false;
   }
+  header->format_version = stream->Read<uint32_t>();
+  header->build_commit = stream->Read<std::string>();
+  header->has_title_id = stream->Read<uint8_t>() != 0;
+  header->title_id = stream->Read<uint32_t>();
+  header->title_version = stream->Read<std::string>();
+  header->gpu_backend = stream->Read<uint32_t>();
+  header->edram_tile_count = stream->Read<uint32_t>();
+  header->draw_resolution_scale_x = stream->Read<uint32_t>();
+  header->draw_resolution_scale_y = stream->Read<uint32_t>();
+  header->has_edram_snapshot = stream->Read<uint8_t>();
+  return !stream->has_error();
+}
 
-  // Save the emulator state to a file
-  ByteStream stream(map->data(), map->size());
-  stream.Write(kEmulatorSaveSignature);
-  stream.Write(title_id_.has_value());
-  if (title_id_.has_value()) {
-    stream.Write(title_id_.value());
+}  // namespace
+
+bool Emulator::IsSaveStateSupported(std::string* out_reason) const {
+  if (!processor_ || !processor_->stack_walker()) {
+    if (out_reason) {
+      *out_reason =
+          "Save states are not supported on this platform (no stack walker).";
+    }
+    return false;
   }
-
-  // It's important we don't hold the global lock here! XThreads need to step
-  // forward (possibly through guarded regions) without worry!
-  processor_->Save(&stream);
-  graphics_system_->Save(&stream);
-  audio_system_->Save(&stream);
-  kernel_state_->Save(&stream);
-  memory_->Save(&stream);
-  map->Close(stream.offset());
-
-  Resume();
+  if (!graphics_system_ || !graphics_system_->command_processor() ||
+      !graphics_system_->command_processor()->SupportsSaveState()) {
+    if (out_reason) {
+      *out_reason =
+          "Save states are not supported by the active GPU backend.";
+    }
+    return false;
+  }
+  if (!memory_ || !audio_system_ || !kernel_state_) {
+    if (out_reason) {
+      *out_reason = "Save states are not available.";
+    }
+    return false;
+  }
+  if (processor_->execution_state() != cpu::ExecutionState::kRunning) {
+    if (out_reason) {
+      *out_reason = "The emulator is paused by the debugger.";
+    }
+    return false;
+  }
   return true;
 }
 
-bool Emulator::RestoreFromFile(const std::filesystem::path& path) {
-  // Restore the emulator state from a file
-  auto map = MappedMemory::Open(path, MappedMemory::Mode::kReadWrite);
-  if (!map) {
+bool Emulator::CanSaveState(std::string* out_reason) const {
+  if (!IsSaveStateSupported(out_reason)) {
     return false;
+  }
+  if (!title_id_.has_value() || !kernel_state_->is_title_open()) {
+    if (out_reason) {
+      *out_reason = "No title is running.";
+    }
+    return false;
+  }
+  if (restoring_) {
+    if (out_reason) {
+      *out_reason = "A save state is already being restored.";
+    }
+    return false;
+  }
+  return true;
+}
+
+bool Emulator::CanRestoreState(std::string* out_reason) const {
+  if (!IsSaveStateSupported(out_reason)) {
+    return false;
+  }
+  if (!title_id_.has_value() || !kernel_state_->is_title_open()) {
+    if (out_reason) {
+      *out_reason =
+          "Launch the matching title before loading a save state.";
+    }
+    return false;
+  }
+  if (restoring_) {
+    if (out_reason) {
+      *out_reason = "A save state is already being restored.";
+    }
+    return false;
+  }
+  return true;
+}
+
+bool Emulator::SaveToFile(const std::filesystem::path& path,
+                          std::string* out_error) {
+  auto fail = [out_error](std::string message) {
+    if (out_error) {
+      *out_error = message;
+    }
+    XELOGE("Save state failed: {}", message);
+    return false;
+  };
+
+  std::string reason;
+  if (!CanSaveState(&reason)) {
+    return fail(std::move(reason));
+  }
+
+  auto command_processor = graphics_system_->command_processor();
+  SaveStateHeader header;
+  header.format_version = kEmulatorSaveFormatVersion;
+  header.build_commit = XE_BUILD_COMMIT;
+  header.has_title_id = title_id_.has_value();
+  header.title_id = title_id_.value_or(0);
+  header.title_version = title_version_;
+  header.gpu_backend =
+      static_cast<uint32_t>(command_processor->GetSaveStateBackend());
+  header.edram_tile_count = command_processor->GetSaveStateEdramTileCount();
+  header.draw_resolution_scale_x =
+      command_processor->GetSaveStateDrawResolutionScaleX();
+  header.draw_resolution_scale_y =
+      command_processor->GetSaveStateDrawResolutionScaleY();
+  header.has_edram_snapshot =
+      command_processor->SupportsSaveStateEdramSnapshot() ? 1 : 0;
+  if (!header.has_edram_snapshot) {
+    XELOGW(
+        "Save state: this GPU backend/configuration does not support EDRAM "
+        "snapshots; the state will be saved without EDRAM contents and "
+        "rendering may be incomplete after loading.");
+  }
+
+  auto stream = FileByteStream::CreateForWrite(path);
+  if (!stream) {
+    return fail(fmt::format("Could not open save state file for writing: {}",
+                            xe::path_to_utf8(path)));
+  }
+
+  Pause();
+  kernel_state_->SuspendTimestampUpdates();
+
+  auto threads =
+      kernel_state_->object_table()->GetObjectsByType<kernel::XThread>(
+          kernel::XObject::Type::Thread);
+  std::vector<kernel::object_ref<kernel::XThread>> guest_threads;
+  guest_threads.reserve(threads.size());
+  for (auto& thread : threads) {
+    if (!thread->is_guest_thread()) {
+      continue;
+    }
+    // A thread with multiple handles is returned once per handle.
+    if (std::ranges::any_of(guest_threads, [&thread](const auto& existing) {
+          return existing.get() == thread.get();
+        })) {
+      continue;
+    }
+    guest_threads.push_back(thread);
+  }
+  std::string prepare_error;
+  bool threads_prepared = true;
+  for (auto& thread : guest_threads) {
+    if (!thread->PrepareSaveState(&prepare_error)) {
+      threads_prepared = false;
+      break;
+    }
+  }
+  if (!threads_prepared) {
+    for (auto& thread : guest_threads) {
+      if (thread->is_guest_thread()) {
+        thread->ClearPreparedSaveState();
+      }
+    }
+    processor_->OnSaveStateFinished();
+    kernel_state_->ResumeTimestampUpdates();
+    Resume();
+    stream->Cancel();
+    return fail(prepare_error);
+  }
+
+  WriteSaveStateHeader(stream.get(), header);
+
+  bool ok = true;
+  std::string failed_stage;
+  // It's important we don't hold the global lock here! XThreads need to step
+  // forward (possibly through guarded regions) without worry!
+  if (!processor_->Save(stream.get())) {
+    ok = false;
+    failed_stage = "processor";
+  } else if (!graphics_system_->Save(stream.get())) {
+    ok = false;
+    failed_stage = "graphics system";
+  } else if (!audio_system_->Save(stream.get())) {
+    ok = false;
+    failed_stage = "audio system";
+  } else if (!kernel_state_->Save(stream.get())) {
+    ok = false;
+    failed_stage = "kernel state";
+  } else if (!memory_->Save(stream.get())) {
+    ok = false;
+    failed_stage = "memory";
+  }
+  if (ok && !stream->has_error()) {
+    stream->Write(kEmulatorSaveTrailerSignature);
+  }
+
+  for (auto& thread : guest_threads) {
+    if (thread->is_guest_thread()) {
+      thread->ClearPreparedSaveState();
+    }
+  }
+  processor_->OnSaveStateFinished();
+  kernel_state_->ResumeTimestampUpdates();
+  Resume();
+
+  if (!ok) {
+    stream->Cancel();
+    return fail(fmt::format("Failed to serialize {}.", failed_stage));
+  }
+  if (stream->has_error()) {
+    std::string error = stream->error();
+    stream->Cancel();
+    return fail(fmt::format("Failed to write save state: {}", error));
+  }
+  if (!stream->Commit()) {
+    return fail(fmt::format("Failed to finish writing save state: {}",
+                            stream->error()));
+  }
+  return true;
+}
+
+bool Emulator::RestoreFromFile(const std::filesystem::path& path,
+                               std::string* out_error) {
+  auto set_error = [out_error](std::string message) {
+    if (out_error) {
+      *out_error = message;
+    }
+    XELOGE("Restore save state failed: {}", message);
+    return false;
+  };
+
+  std::string reason;
+  if (!CanRestoreState(&reason)) {
+    return set_error(std::move(reason));
+  }
+
+  auto stream = FileByteStream::OpenForRead(path);
+  if (!stream) {
+    return set_error(fmt::format("Could not open save state file: {}",
+                                 xe::path_to_utf8(path)));
+  }
+
+  SaveStateHeader header;
+  if (!ReadSaveStateHeader(stream.get(), &header)) {
+    return set_error("Invalid or truncated save state file.");
+  }
+  if (header.format_version != kEmulatorSaveFormatVersion) {
+    return set_error(fmt::format(
+        "Unsupported save state format version {} (expected {}).",
+        header.format_version, kEmulatorSaveFormatVersion));
+  }
+  if (header.build_commit != XE_BUILD_COMMIT) {
+    return set_error(fmt::format(
+        "Save state was created by a different emulator build ({}).",
+        header.build_commit));
+  }
+  if (!header.has_title_id || !title_id_.has_value() ||
+      header.title_id != title_id_.value()) {
+    return set_error("Save state belongs to a different title.");
+  }
+  if (header.title_version != title_version_) {
+    return set_error(fmt::format(
+        "Save state title version {} does not match the running title "
+        "version {}.",
+        header.title_version, title_version_));
+  }
+  auto command_processor = graphics_system_->command_processor();
+  if (header.gpu_backend !=
+      static_cast<uint32_t>(command_processor->GetSaveStateBackend())) {
+    return set_error("Save state was created with a different GPU backend.");
+  }
+  const uint32_t current_edram_tile_count =
+      command_processor->GetSaveStateEdramTileCount();
+  const uint32_t current_scale_x =
+      command_processor->GetSaveStateDrawResolutionScaleX();
+  const uint32_t current_scale_y =
+      command_processor->GetSaveStateDrawResolutionScaleY();
+  if (header.edram_tile_count != current_edram_tile_count ||
+      header.draw_resolution_scale_x != current_scale_x ||
+      header.draw_resolution_scale_y != current_scale_y) {
+    return set_error(fmt::format(
+        "Save state GPU configuration ({} EDRAM tiles, {}x{} resolution "
+        "scale) does not match the current configuration ({} EDRAM tiles, "
+        "{}x{} resolution scale).",
+        header.edram_tile_count, header.draw_resolution_scale_x,
+        header.draw_resolution_scale_y, current_edram_tile_count,
+        current_scale_x, current_scale_y));
+  }
+  if (header.has_edram_snapshot !=
+      (command_processor->SupportsSaveStateEdramSnapshot() ? 1 : 0)) {
+    return set_error(
+        "Save state does not have the expected EDRAM snapshot.");
+  }
+  if (!header.has_edram_snapshot) {
+    XELOGW(
+        "Restore save state: this state has no EDRAM snapshot; rendering may "
+        "be incomplete until the guest redraws the missing contents.");
   }
 
   restoring_ = true;
-
-  // Terminate any loaded titles.
   Pause();
-  kernel_state_->TerminateTitle();
-
-  auto lock = global_critical_region::AcquireDirect();
-  ByteStream stream(map->data(), map->size());
-  if (stream.Read<uint32_t>() != kEmulatorSaveSignature) {
-    return false;
+  kernel_state_->SuspendTimestampUpdates();
+  // Hold references to the old guest threads until they are terminated, then
+  // detach their guest allocations. A reference may outlive the restore (for
+  // example WaitUntilExit waiting on the old main thread), and its destructor
+  // must not free allocations owned by the restored title.
+  std::vector<kernel::object_ref<kernel::XThread>> old_guest_threads;
+  for (auto& thread :
+       kernel_state_->object_table()->GetObjectsByType<kernel::XThread>()) {
+    if (thread->is_guest_thread()) {
+      old_guest_threads.push_back(thread);
+    }
   }
+  // Keep the title's mounted content available while reloading its modules and
+  // files for the restore; this is the same title in the same session.
+  kernel_state_->TerminateTitle(false);
+  for (auto& thread : old_guest_threads) {
+    thread->DetachGuestAllocations();
+  }
+  old_guest_threads.clear();
+  if (audio_media_player_) {
+    audio_media_player_->ResetForTitleTermination();
+  }
+  // Release the old main thread before anything in restored memory is rebuilt,
+  // otherwise its destructor could free memory owned by the restored state.
+  {
+    std::lock_guard<std::mutex> lock(main_thread_mutex_);
+    if (main_thread_) {
+      main_thread_->DetachGuestAllocations();
+    }
+    main_thread_.reset();
+  }
+  // Free the old title's allocations so reloading modules can reserve their
+  // guest address ranges before the restored page tables are put in place.
+  memory_->ReleaseTitleAllocations(
+      kernel_state_->GetHostThreadGuestAddresses());
 
-  auto has_title_id = stream.Read<bool>();
-  std::optional<uint32_t> title_id;
-  if (!has_title_id) {
-    title_id = {};
+  auto fail_restore = [&](std::string message) {
+    // Drop any partially restored title state so the emulator does not keep
+    // half-restored threads or objects.
+    kernel_state_->TerminateTitle();
+    if (audio_media_player_) {
+      audio_media_player_->ResetForTitleTermination();
+    }
+    {
+      std::lock_guard<std::mutex> lock(main_thread_mutex_);
+      if (main_thread_) {
+        main_thread_->DetachGuestAllocations();
+      }
+      main_thread_.reset();
+    }
+    memory_->ReleaseTitleAllocations(
+        kernel_state_->GetHostThreadGuestAddresses());
+    kernel_state_->ResumeTimestampUpdates();
+    Resume();
+    restoring_ = false;
+    restore_fence_.Signal();
+    return set_error(std::move(message));
+  };
+
+  bool ok = true;
+  std::string failed_stage;
+  if (!processor_->Restore(stream.get())) {
+    ok = false;
+    failed_stage = "processor";
+  } else if (!graphics_system_->Restore(stream.get())) {
+    ok = false;
+    failed_stage = "graphics system";
+  } else if (!audio_system_->Restore(stream.get())) {
+    ok = false;
+    failed_stage = "audio system";
+  } else if (!kernel_state_->Restore(stream.get())) {
+    ok = false;
+    failed_stage = "kernel state";
+  } else if (!memory_->Restore(stream.get())) {
+    ok = false;
+    failed_stage = "memory";
   } else {
-    title_id = stream.Read<uint32_t>();
+    uint32_t trailer = stream->Read<uint32_t>();
+    if (stream->has_error() || trailer != kEmulatorSaveTrailerSignature ||
+        stream->offset() != stream->file_size()) {
+      ok = false;
+      failed_stage = "save state trailer";
+    }
   }
-  if (title_id_.has_value() != title_id.has_value() ||
-      title_id_.value() != title_id.value()) {
-    // Swapping between titles is unsupported at the moment.
-    assert_always();
-    return false;
-  }
-
-  if (!processor_->Restore(&stream)) {
-    XELOGE("Could not restore processor!");
-    return false;
-  }
-  if (!graphics_system_->Restore(&stream)) {
-    XELOGE("Could not restore graphics system!");
-    return false;
-  }
-  if (!audio_system_->Restore(&stream)) {
-    XELOGE("Could not restore audio system!");
-    return false;
-  }
-  if (!kernel_state_->Restore(&stream)) {
-    XELOGE("Could not restore kernel state!");
-    return false;
-  }
-  if (!memory_->Restore(&stream)) {
-    XELOGE("Could not restore memory!");
-    return false;
+  if (!ok) {
+    return fail_restore(fmt::format("Could not restore {}.", failed_stage));
   }
 
   // Update the main thread.
   auto threads =
       kernel_state_->object_table()->GetObjectsByType<kernel::XThread>();
-  for (auto thread : threads) {
-    if (thread->main_thread()) {
-      main_thread_ = thread;
-      break;
+  {
+    kernel::object_ref<kernel::XThread> restored_main_thread;
+    for (auto thread : threads) {
+      if (thread->main_thread()) {
+        restored_main_thread = thread;
+        break;
+      }
     }
+    if (!restored_main_thread) {
+      XELOGW("RestoreFromFile: no main thread found in restored state");
+    }
+    std::lock_guard<std::mutex> lock(main_thread_mutex_);
+    main_thread_ = restored_main_thread;
   }
 
+  // Fix up host pointers stored in restored guest memory while everything is
+  // still parked, before host workers can execute restored guest callbacks.
+  for (auto& thread : threads) {
+    thread->FixupRestoredPCRAfterMemoryRestore();
+  }
+  // Timers can only be armed once the restored memory and objects are final.
+  auto timers =
+      kernel_state_->object_table()->GetObjectsByType<kernel::XTimer>();
+  for (auto& timer : timers) {
+    timer->ArmRestoredTimer();
+  }
+  kernel_state_->ResumeTimestampUpdates();
+
+  // Resume the rest of the emulator before starting restored guest threads.
   Resume();
 
-  restore_fence_.Signal();
+  // Start restored guest threads according to their restored guest suspend
+  // counts.
+  for (auto& thread : threads) {
+    thread->ApplyRestoredSuspendState();
+  }
+
   restoring_ = false;
+  restore_fence_.Signal();
 
   return true;
 }
@@ -1651,25 +2038,56 @@ bool Emulator::ExceptionCallback(Exception* ex) {
 
 void Emulator::WaitUntilExit() {
   while (true) {
-    if (main_thread_) {
-      // The title may also request to exit (launch another executable or
-      // return to the dashboard) from any of its threads, it is then
-      // terminated from the host.
-      xe::threading::WaitHandle* wait_handles[] = {main_thread_->thread(),
-                                                   title_exit_event_.get()};
-      xe::threading::WaitAny(wait_handles, xe::countof(wait_handles), false);
+    if (title_exit_request_ != TitleExitRequest::kNone) {
+      break;
     }
+    if (restoring_.load()) {
+      restore_fence_.Wait();
+      continue;
+    }
+
+    kernel::object_ref<kernel::XThread> waited_thread;
+    {
+      std::lock_guard<std::mutex> lock(main_thread_mutex_);
+      waited_thread = main_thread_;
+    }
+    if (!waited_thread) {
+      // A restore may have replaced the main thread without it being visible
+      // when the wait started; wait for it if restoring is in progress now.
+      if (restoring_.load()) {
+        restore_fence_.Wait();
+        continue;
+      }
+      break;
+    }
+    if (!waited_thread->thread()) {
+      break;
+    }
+
+    // The title may also request to exit (launch another executable or return
+    // to the dashboard) from any of its threads, it is then terminated from
+    // the host. Keeping a reference to the waited thread keeps its handle
+    // valid even if a restore replaces main_thread_ while waiting.
+    xe::threading::WaitHandle* wait_handles[] = {waited_thread->thread(),
+                                                 title_exit_event_.get()};
+    xe::threading::WaitAny(wait_handles, xe::countof(wait_handles), false);
 
     if (title_exit_request_ != TitleExitRequest::kNone) {
       break;
     }
-
-    if (restoring_) {
+    if (restoring_.load()) {
       restore_fence_.Wait();
-    } else {
-      // Not restoring and the thread exited. We're finished.
-      break;
+      continue;
     }
+    {
+      std::lock_guard<std::mutex> lock(main_thread_mutex_);
+      if (main_thread_.get() != waited_thread.get()) {
+        // A restore installed a different main thread.
+        continue;
+      }
+    }
+    // The same main thread has exited. We're finished.
+    break;
   }
 
   on_exit();
@@ -2027,7 +2445,10 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   if (!main_thread) {
     return X_STATUS_UNSUCCESSFUL;
   }
-  main_thread_ = main_thread;
+  {
+    std::lock_guard<std::mutex> lock(main_thread_mutex_);
+    main_thread_ = main_thread;
+  }
   on_launch(title_id_.value(), title_name_);
 
   // Plugins must be loaded after calling LaunchModule() and

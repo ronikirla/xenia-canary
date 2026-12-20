@@ -10,6 +10,7 @@
 #ifndef XENIA_CPU_THREAD_DEBUG_INFO_H_
 #define XENIA_CPU_THREAD_DEBUG_INFO_H_
 
+#include <atomic>
 #include <vector>
 
 #include "xenia/base/host_thread_context.h"
@@ -54,6 +55,11 @@ struct ThreadDebugInfo {
   State state = State::kAlive;
   // Whether the debugger has forcefully suspended this thread.
   bool suspended = false;
+
+  // Save-state safe-point parking: while true, the thread is waiting inside a
+  // temporary breakpoint handler until save_state_park_release is set.
+  std::atomic<bool> save_state_in_park_loop{false};
+  std::atomic<bool> save_state_park_release{false};
 
   // A breakpoint managed by the stepping system, installed as required to
   // trigger a break at the next instruction.

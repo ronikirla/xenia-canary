@@ -869,24 +869,116 @@ void Memory::DumpMap() {
   XELOGE("");
 }
 
+namespace {
+
+constexpr fourcc_t kMemorySaveSignature = make_fourcc("XMEM");
+
+bool IsBackingRangeCovered(
+    const std::vector<std::pair<uint32_t, uint32_t>>& ranges, uint32_t offset,
+    uint32_t size) {
+  uint64_t end = uint64_t(offset) + size;
+  for (const auto& range : ranges) {
+    uint64_t range_end = uint64_t(range.first) + range.second;
+    if (range.first <= offset && end <= range_end) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void AddBackingRangeCovered(std::vector<std::pair<uint32_t, uint32_t>>& ranges,
+                            uint32_t offset, uint32_t size) {
+  ranges.emplace_back(offset, size);
+  std::sort(ranges.begin(), ranges.end());
+  size_t write_index = 0;
+  for (size_t i = 0; i < ranges.size(); i++) {
+    if (write_index > 0) {
+      auto& previous = ranges[write_index - 1];
+      uint64_t previous_end = uint64_t(previous.first) + previous.second;
+      if (uint64_t(ranges[i].first) <= previous_end) {
+        previous.second = static_cast<uint32_t>(
+            std::max<uint64_t>(previous_end, uint64_t(ranges[i].first) +
+                                                  ranges[i].second) -
+            previous.first);
+        continue;
+      }
+    }
+    ranges[write_index++] = ranges[i];
+  }
+  ranges.resize(write_index);
+}
+
+}  // namespace
+
 bool Memory::Save(ByteStream* stream) {
   XELOGD("Serializing memory...");
-  heaps_.v00000000.Save(stream);
-  heaps_.v40000000.Save(stream);
-  heaps_.v80000000.Save(stream);
-  heaps_.v90000000.Save(stream);
-  heaps_.physical.Save(stream);
+  stream->Write(kMemorySaveSignature);
 
-  return true;
+  // Track backing ranges whose page contents have already been written so
+  // aliased views (the two XEX views and the physical views) don't duplicate
+  // data in the save file.
+  std::vector<std::pair<uint32_t, uint32_t>> covered_xex;
+  std::vector<std::pair<uint32_t, uint32_t>> covered_physical;
+  auto make_filter =
+      [](std::vector<std::pair<uint32_t, uint32_t>>* covered,
+         uint32_t guest_base, uint32_t backing_offset) {
+        return [covered, guest_base, backing_offset](
+                   uint32_t guest_address, uint32_t page_size) {
+          uint32_t offset =
+              guest_address - guest_base + backing_offset;
+          if (IsBackingRangeCovered(*covered, offset, page_size)) {
+            return false;
+          }
+          AddBackingRangeCovered(*covered, offset, page_size);
+          return true;
+        };
+      };
+
+  bool ok = heaps_.v00000000.Save(stream) &&
+            heaps_.v40000000.Save(stream) &&
+            heaps_.v80000000.Save(
+                stream, make_filter(&covered_xex, 0x80000000, 0)) &&
+            heaps_.v90000000.Save(
+                stream, make_filter(&covered_xex, 0x90000000, 0)) &&
+            heaps_.physical.Save(
+                stream, make_filter(&covered_physical, 0, 0)) &&
+            heaps_.v7F000000.Save(
+                stream, make_filter(&covered_physical, 0x7F000000, 0)) &&
+            heaps_.vA0000000.Save(
+                stream, make_filter(&covered_physical, 0xA0000000, 0)) &&
+            heaps_.vC0000000.Save(
+                stream, make_filter(&covered_physical, 0xC0000000, 0)) &&
+            heaps_.vE0000000.Save(
+                stream, make_filter(&covered_physical, 0xE0000000, 0x1000));
+
+  return ok && !stream->has_error();
 }
 
 bool Memory::Restore(ByteStream* stream) {
   XELOGD("Restoring memory...");
-  heaps_.v00000000.Restore(stream);
-  heaps_.v40000000.Restore(stream);
-  heaps_.v80000000.Restore(stream);
-  heaps_.v90000000.Restore(stream);
-  heaps_.physical.Restore(stream);
+  if (stream->Read<uint32_t>() != kMemorySaveSignature) {
+    XELOGE("Memory::Restore - invalid magic value");
+    return false;
+  }
+
+  bool ok = heaps_.v00000000.Restore(stream) &&
+            heaps_.v40000000.Restore(stream) &&
+            heaps_.v80000000.Restore(stream) &&
+            heaps_.v90000000.Restore(stream) &&
+            heaps_.physical.Restore(stream) &&
+            heaps_.v7F000000.Restore(stream) &&
+            heaps_.vA0000000.Restore(stream) &&
+            heaps_.vC0000000.Restore(stream) &&
+            heaps_.vE0000000.Restore(stream);
+  if (!ok || stream->has_error()) {
+    return false;
+  }
+
+  // Host watch state from before the restore refers to the replaced title.
+  heaps_.v7F000000.ResetSystemPageFlags();
+  heaps_.vA0000000.ResetSystemPageFlags();
+  heaps_.vC0000000.ResetSystemPageFlags();
+  heaps_.vE0000000.ResetSystemPageFlags();
 
   return true;
 }
@@ -1025,27 +1117,44 @@ void BaseHeap::DumpMap() {
 }
 
 bool BaseHeap::Save(ByteStream* stream) {
+  return Save(stream, PageDataFilter());
+}
+
+bool BaseHeap::Save(ByteStream* stream,
+                    const PageDataFilter& page_data_filter) {
   XELOGD("Heap {:08X}-{:08X}", heap_base_, heap_base_ + (heap_size_ - 1));
 
   for (size_t i = 0; i < page_table_.size(); i++) {
     auto& page = page_table_[i];
     stream->Write(page.qword);
-    if (!page.state) {
-      // Unallocated.
-      continue;
+
+    bool write_data = false;
+    if (page.state & kMemoryAllocationCommit) {
+      if (!page_data_filter ||
+          page_data_filter(heap_base_ + uint32_t(i * page_size_),
+                           page_size_)) {
+        write_data = true;
+      }
+    }
+    stream->Write<uint8_t>(write_data ? 1 : 0);
+    if (stream->has_error()) {
+      return false;
     }
 
-    // TODO(DrChat): write compressed with snappy.
-    if (page.state & kMemoryAllocationCommit) {
+    if (write_data) {
       void* addr = TranslateRelative(i * page_size_);
 
       memory::PageAccess old_access;
       memory::Protect(addr, page_size_, memory::PageAccess::kReadWrite,
                       &old_access);
 
+      // TODO(DrChat): write compressed with snappy.
       stream->Write(addr, page_size_);
 
       memory::Protect(addr, page_size_, old_access, nullptr);
+      if (stream->has_error()) {
+        return false;
+      }
     }
   }
 
@@ -1056,43 +1165,77 @@ bool BaseHeap::Restore(ByteStream* stream) {
   XELOGD("Heap {:08X}-{:08X}", heap_base_, heap_base_ + (heap_size_ - 1));
 
   for (size_t i = 0; i < page_table_.size(); i++) {
-    auto& page = page_table_[i];
-    page.qword = stream->Read<uint64_t>();
-    if (!page.state) {
-      // Unallocated.
-      continue;
+    PageEntry old_page = page_table_[i];
+    PageEntry new_page = {};
+    new_page.qword = stream->Read<uint64_t>();
+    uint8_t has_data = stream->Read<uint8_t>();
+    if (stream->has_error()) {
+      return false;
+    }
+    page_table_[i] = new_page;
+
+    const bool old_committed =
+        (old_page.state & kMemoryAllocationCommit) != 0;
+    const bool new_committed =
+        (new_page.state & kMemoryAllocationCommit) != 0;
+    if (!new_committed && has_data) {
+      XELOGE("BaseHeap::Restore: page data for uncommitted page {:08X}",
+             heap_base_ + uint32_t(i * page_size_));
+      return false;
     }
 
-    memory::PageAccess page_access = memory::PageAccess::kNoAccess;
-    if ((page.current_protect & kMemoryProtectRead) &&
-        (page.current_protect & kMemoryProtectWrite)) {
-      page_access = memory::PageAccess::kReadWrite;
-    } else if (page.current_protect & kMemoryProtectRead) {
-      page_access = memory::PageAccess::kReadOnly;
-    }
+    void* addr = TranslateRelative(i * page_size_);
+    if (new_committed) {
+      // Commit the host pages if they weren't committed before. We do not need
+      // to reserve any memory, as the mapping has already taken care of that.
+      if (!old_committed && !ShouldSkipHostCommit(*this)) {
+        if (!xe::memory::AllocFixed(
+                addr, page_size_,
+                memory::AllocationType::kCommit,
+                memory::PageAccess::kReadWrite)) {
+          XELOGE("BaseHeap::Restore: failed to commit host page {:08X}",
+                 heap_base_ + uint32_t(i * page_size_));
+          return false;
+        }
+      }
 
-    // Commit the memory if it isn't already. We do not need to reserve any
-    // memory, as the mapping has already taken care of that.
-    if (page.state & kMemoryAllocationCommit) {
-      xe::memory::AllocFixed(TranslateRelative(i * page_size_), page_size_,
-                             memory::AllocationType::kCommit,
-                             memory::PageAccess::kReadWrite);
-    }
+      if (has_data) {
+        if (!xe::memory::Protect(addr, page_size_,
+                                 memory::PageAccess::kReadWrite, nullptr)) {
+          XELOGE("BaseHeap::Restore: failed to unprotect host page {:08X}",
+                 heap_base_ + uint32_t(i * page_size_));
+          return false;
+        }
+        // TODO(DrChat): read compressed with snappy.
+        stream->Read(addr, page_size_);
+        if (stream->has_error()) {
+          return false;
+        }
+      }
 
-    // Now read into memory. We'll set R/W protection first, then set the
-    // protection back to its previous state.
-    // TODO(DrChat): read compressed with snappy.
-    if (page.state & kMemoryAllocationCommit) {
-      void* addr = TranslateRelative(i * page_size_);
+      memory::PageAccess page_access = ToPageAccess(new_page.current_protect);
+      if (!xe::memory::Protect(addr, page_size_, page_access, nullptr)) {
+        XELOGE("BaseHeap::Restore: failed to protect host page {:08X}",
+               heap_base_ + uint32_t(i * page_size_));
+        return false;
+      }
+    } else if (old_committed) {
+      // Reset protection of host pages that are no longer committed to match
+      // the initial mapping state.
       xe::memory::Protect(addr, page_size_, memory::PageAccess::kReadWrite,
                           nullptr);
-
-      stream->Read(addr, page_size_);
-
-      xe::memory::Protect(addr, page_size_, page_access, nullptr);
     }
   }
 
+  // Recompute allocation accounting and the free block tracker.
+  uint32_t reserved_page_count = 0;
+  for (const PageEntry& page : page_table_) {
+    if (page.state) {
+      ++reserved_page_count;
+    }
+  }
+  unreserved_page_count_ =
+      uint32_t(page_table_.size()) - reserved_page_count;
   RebuildFreeBlocks();
 
   return true;
@@ -2338,6 +2481,15 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
   }
 
   return BaseHeap::Protect(address, size, protect);
+}
+
+void PhysicalHeap::ResetSystemPageFlags() {
+  auto global_lock = global_critical_region_.Acquire();
+  for (SystemPageFlagsBlock& block : system_page_flags_) {
+    block.notify_on_invalidation = 0;
+    block.notify_on_read = 0;
+    block.read_watch_alias = 0;
+  }
 }
 
 void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address,

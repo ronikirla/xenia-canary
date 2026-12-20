@@ -10,10 +10,12 @@
 #ifndef XENIA_KERNEL_KERNEL_STATE_H_
 #define XENIA_KERNEL_KERNEL_STATE_H_
 
+#include <atomic>
 #include <bitset>
 #include <condition_variable>
 #include <functional>
 #include <list>
+#include <mutex>
 #include <vector>
 
 #include "xenia/base/bit_map.h"
@@ -273,7 +275,10 @@ class KernelState {
   X_RESULT ApplyTitleUpdate(const object_ref<UserModule> title_module);
   // Terminates a title: Unloads all modules, and kills all guest threads.
   // This DOES NOT RETURN if called from a guest thread!
-  void TerminateTitle();
+  // Terminates all title-owned state. close_title_content is false when
+  // restoring the same title in place, which still needs its mounted content
+  // to reload modules and reopen files.
+  void TerminateTitle(bool close_title_content = true);
   // Guest addresses inside allocations owned by host threads, which must
   // survive the release of title memory.
   std::vector<uint32_t> GetHostThreadGuestAddresses();
@@ -328,6 +333,14 @@ class KernelState {
 
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
+  // Stops/resumes the 1 ms guest timestamp bundle timer so it cannot write
+  // guest memory while a save state is being serialized or restored.
+  void SuspendTimestampUpdates();
+  void ResumeTimestampUpdates();
+  // Parks the deferred dispatch worker between callbacks while the emulator
+  // is paused so it cannot be suspended in the middle of guest code.
+  void PauseDispatchThread();
+  void ResumeDispatchThread();
 
   uint32_t notification_position_ = 2;
   XDeploymentType deployment_type_ = XDeploymentType::kOther;
@@ -428,6 +441,12 @@ class KernelState {
 
   uint32_t ke_timestamp_bundle_ptr_ = 0;
   std::unique_ptr<xe::threading::HighResolutionTimer> timestamp_timer_;
+  std::mutex timestamp_mutex_;
+  bool timestamp_updates_suspended_ = false;
+
+  std::atomic<bool> dispatch_thread_paused_{false};
+  xe::threading::Fence dispatch_thread_pause_fence_;
+  std::unique_ptr<xe::threading::Event> dispatch_thread_resume_event_;
   uint32_t quantum_timer_counter_ = 0;
   cpu::backend::GuestTrampolineGroup kernel_trampoline_group_;
   // fixed address referenced by dashboards. Data is currently unknown

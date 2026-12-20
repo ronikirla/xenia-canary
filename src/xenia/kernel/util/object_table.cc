@@ -105,11 +105,12 @@ bool ObjectTable::Resize(uint32_t new_capacity, bool host) {
   }
 
   if (host) {
-    last_free_host_entry_ = capacity;
+    last_free_host_entry_ =
+        new_capacity > capacity ? capacity : (new_capacity ? 1 : 0);
     host_table_capacity_ = new_capacity;
     host_table_ = new_table;
   } else {
-    last_free_entry_ = capacity;
+    last_free_entry_ = new_capacity > capacity ? capacity : 0;
     table_capacity_ = new_capacity;
     table_ = new_table;
   }
@@ -558,44 +559,74 @@ X_STATUS ObjectTable::GetObjectByName(const std::string_view name,
   return X_STATUS_SUCCESS;
 }
 
+constexpr uint32_t kMaxObjectTableCapacity = 1u << 20;
+
 bool ObjectTable::Save(ByteStream* stream) {
   // Version 2 preserves unknown legacy counts without older readers mistaking
   // them for fresh objects whose opens have not been tracked yet.
+  // Version 3 only serializes the guest table: host objects and host slots
+  // are live host state and are not restored.
   stream->Write<uint32_t>(UINT32_MAX);
-  stream->Write<uint32_t>(2);
-  stream->Write<uint32_t>(host_table_capacity_);
-  for (uint32_t i = 0; i < host_table_capacity_; i++) {
-    auto& entry = host_table_[i];
-    stream->Write<int32_t>(entry.handle_ref_count);
-    stream->Write<int32_t>(entry.guest_open_count);
-  }
-
+  stream->Write<uint32_t>(3);
   stream->Write<uint32_t>(table_capacity_);
   for (uint32_t i = 0; i < table_capacity_; i++) {
     auto& entry = table_[i];
     stream->Write<int32_t>(entry.handle_ref_count);
     stream->Write<int32_t>(entry.guest_open_count);
   }
-
-  return true;
+  return !stream->has_error();
 }
 
 bool ObjectTable::Restore(ByteStream* stream) {
   uint32_t host_capacity = stream->Read<uint32_t>();
+  if (stream->has_error()) {
+    return false;
+  }
   const bool has_guest_open_counts = host_capacity == UINT32_MAX;
   if (has_guest_open_counts) {
     const uint32_t version = stream->Read<uint32_t>();
-    if (version != 1 && version != 2) {
+    if (stream->has_error() || (version != 1 && version != 2 && version != 3)) {
       return false;
     }
+    if (version == 3) {
+      const uint32_t guest_capacity = stream->Read<uint32_t>();
+      if (stream->has_error() ||
+          guest_capacity > kMaxObjectTableCapacity) {
+        return false;
+      }
+      // Release objects of the title being replaced, keeping the live host
+      // table untouched.
+      PurgeAllObjects();
+      if (!Resize(guest_capacity, false)) {
+        return false;
+      }
+      for (uint32_t i = 0; i < table_capacity_; i++) {
+        auto& entry = table_[i];
+        entry.object = nullptr;
+        entry.handle_ref_count = stream->Read<int32_t>();
+        entry.guest_open_count = stream->Read<int32_t>();
+      }
+      // All slots are empty until objects are restored; start allocation scans
+      // from the beginning to avoid retaining a cursor from the old table.
+      last_free_entry_ = 0;
+      return !stream->has_error();
+    }
     host_capacity = stream->Read<uint32_t>();
+    if (stream->has_error()) {
+      return false;
+    }
   }
   if (!has_guest_open_counts) {
     XELOGW(
         "Legacy object table has no guest-open counts; restored objects "
         "retain legacy close behavior without guest close callbacks");
   }
-  Resize(host_capacity, true);
+  if (host_capacity > kMaxObjectTableCapacity) {
+    return false;
+  }
+  if (!Resize(host_capacity, true)) {
+    return false;
+  }
   for (uint32_t i = 0; i < host_table_capacity_; i++) {
     auto& entry = host_table_[i];
     // entry.object = nullptr;
@@ -604,7 +635,11 @@ bool ObjectTable::Restore(ByteStream* stream) {
         has_guest_open_counts ? stream->Read<int32_t>() : kUnknownGuestOpens;
   }
 
-  Resize(stream->Read<uint32_t>(), false);
+  const uint32_t guest_capacity = stream->Read<uint32_t>();
+  if (stream->has_error() || guest_capacity > kMaxObjectTableCapacity ||
+      !Resize(guest_capacity, false)) {
+    return false;
+  }
   for (uint32_t i = 0; i < table_capacity_; i++) {
     auto& entry = table_[i];
     // entry.object = nullptr;
@@ -613,23 +648,71 @@ bool ObjectTable::Restore(ByteStream* stream) {
         has_guest_open_counts ? stream->Read<int32_t>() : kUnknownGuestOpens;
   }
 
-  return true;
+  return !stream->has_error();
+}
+
+bool ObjectTable::CanRestoreHandle(X_HANDLE handle) const {
+  const bool is_host_object = XObject::is_handle_host_object(handle);
+  const uint32_t slot = GetHandleSlot(handle, is_host_object);
+  const uint32_t capacity =
+      is_host_object ? host_table_capacity_ : table_capacity_;
+  return slot < capacity;
 }
 
 X_STATUS ObjectTable::RestoreHandle(X_HANDLE handle, XObject* object) {
+  if (!object) {
+    return X_STATUS_INVALID_HANDLE;
+  }
   const bool is_host_object = XObject::is_handle_host_object(handle);
   uint32_t slot = GetHandleSlot(handle, is_host_object);
   uint32_t capacity = is_host_object ? host_table_capacity_ : table_capacity_;
-  assert_true(capacity > slot);
-
-  if (capacity > slot) {
-    auto& entry = is_host_object ? host_table_[slot] : table_[slot];
-    entry.object = object;
-    entry.generation = ++next_handle_generation_;
-    object->Retain();
+  if (slot >= capacity) {
+    return X_STATUS_INVALID_HANDLE;
   }
 
+  auto& entry = is_host_object ? host_table_[slot] : table_[slot];
+  if (entry.object == object) {
+    return X_STATUS_SUCCESS;
+  }
+  if (entry.object) {
+    return X_STATUS_INVALID_HANDLE;
+  }
+  entry.object = object;
+  entry.generation = ++next_handle_generation_;
+  object->Retain();
+
   return X_STATUS_SUCCESS;
+}
+
+void ObjectTable::FinishRestore() {
+  auto global_lock = global_critical_region_.Acquire();
+  for (uint32_t i = 0; i < table_capacity_; i++) {
+    auto& entry = table_[i];
+    if (!entry.object) {
+      entry.handle_ref_count = 0;
+      entry.guest_open_count = kUntrackedGuestOpens;
+    }
+  }
+}
+
+void ObjectTable::ForgetRestoredHandle(X_HANDLE handle, XObject* object) {
+  if (!object) {
+    return;
+  }
+  const bool is_host_object = XObject::is_handle_host_object(handle);
+  uint32_t slot = GetHandleSlot(handle, is_host_object);
+  uint32_t capacity = is_host_object ? host_table_capacity_ : table_capacity_;
+  if (slot >= capacity) {
+    return;
+  }
+  auto& entry = is_host_object ? host_table_[slot] : table_[slot];
+  if (entry.object != object) {
+    return;
+  }
+  entry.object = nullptr;
+  entry.handle_ref_count = 0;
+  entry.guest_open_count = kUntrackedGuestOpens;
+  object->Release();
 }
 
 }  // namespace util

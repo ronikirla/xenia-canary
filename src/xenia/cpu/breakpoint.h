@@ -56,6 +56,11 @@ class Breakpoint {
   // Whether the breakpoint is currently installed and active.
   bool is_installed() const { return installed_; }
 
+  // Temporary breakpoints are used by save-state safe-point parking, where a
+  // hit parks the thread instead of entering the debugger pause state.
+  bool is_temporary() const { return temporary_; }
+  void set_temporary(bool temporary) { temporary_ = temporary; }
+
   std::string to_string() const;
 
   // Returns a guest function that contains the guest address, if any.
@@ -117,6 +122,8 @@ class Breakpoint {
   bool installed_ = false;
   // True if user enabled.
   bool enabled_ = true;
+  // True if this breakpoint is owned by save-state safe-point parking.
+  bool temporary_ = false;
   // Depth of suspends (must be 0 to be installed). Defaults to suspended so
   // that it's never installed unless the debugger knows about it.
   int suspend_count_ = 1;

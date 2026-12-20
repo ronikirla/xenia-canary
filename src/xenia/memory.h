@@ -265,6 +265,12 @@ class BaseHeap {
                                           uint32_t high_address);
 
   bool Save(ByteStream* stream);
+  // Extended save used by Memory::Save to avoid storing aliased backing pages
+  // more than once. The filter is called for each committed page before its
+  // contents are written; returning true includes the data in the stream.
+  using PageDataFilter =
+      std::function<bool(uint32_t guest_address, uint32_t page_size)>;
+  bool Save(ByteStream* stream, const PageDataFilter& page_data_filter);
   bool Restore(ByteStream* stream);
 
   void Reset();
@@ -349,6 +355,10 @@ class PhysicalHeap : public BaseHeap {
   bool ReleaseView(uint32_t base_address);
   bool Protect(uint32_t address, uint32_t size, uint32_t protect,
                uint32_t* old_protect = nullptr) override;
+
+  // Clears host-side invalidation/read watches on this physical view. Used
+  // when the guest-visible state is replaced by a save state restore.
+  void ResetSystemPageFlags();
 
   void EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
                              bool enable_invalidation_notifications,

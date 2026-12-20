@@ -9,6 +9,11 @@
 
 #include "xenia/apu/xma_decoder.h"
 
+#include "xenia/base/byte_stream.h"
+
+#include <cstring>
+#include <vector>
+
 #include "xenia/apu/xma_context.h"
 #include "xenia/apu/xma_context_fake.h"
 #include "xenia/apu/xma_context_master.h"
@@ -410,6 +415,74 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
 #pragma warning(suppress : 4065)
     }
   }
+}
+
+bool XmaDecoder::Save(ByteStream* stream) {
+  stream->Write(kXmaSaveSignature);
+  stream->Write<uint32_t>(kContextCount);
+  for (uint32_t i = 0; i < kContextCount; ++i) {
+    uint8_t flags = 0;
+    if (contexts_[i]->is_allocated()) {
+      flags |= 1;
+    }
+    if (contexts_[i]->is_enabled()) {
+      flags |= 2;
+    }
+    stream->Write<uint8_t>(flags);
+  }
+  stream->Write(register_file_.values, sizeof(register_file_.values));
+  return !stream->has_error();
+}
+
+bool XmaDecoder::Restore(ByteStream* stream) {
+  if (stream->Read<uint32_t>() != kXmaSaveSignature) {
+    return false;
+  }
+  uint32_t context_count = stream->Read<uint32_t>();
+  if (stream->has_error() || context_count != kContextCount) {
+    return false;
+  }
+  std::vector<uint8_t> context_flags(context_count);
+  stream->Read(context_flags.data(), context_flags.size());
+  std::vector<uint32_t> registers(XmaRegisterFile::kRegisterCount);
+  stream->Read(registers.data(), registers.size() * sizeof(uint32_t));
+  if (stream->has_error()) {
+    return false;
+  }
+  for (uint8_t flags : context_flags) {
+    if (flags & ~uint8_t(3)) {
+      return false;
+    }
+  }
+
+  // Reset the host-side decoder state; this also clears the old guest context
+  // data, which is replaced by the restored memory immediately afterwards.
+  bool any_enabled = false;
+  for (uint32_t i = 0; i < kContextCount; ++i) {
+    contexts_[i]->Clear();
+    contexts_[i]->set_is_allocated(false);
+    contexts_[i]->set_is_enabled(false);
+  }
+  context_bitmap_.Reset();
+  for (uint32_t i = 0; i < kContextCount; ++i) {
+    const uint8_t flags = context_flags[i];
+    const bool allocated = (flags & 1) != 0;
+    const bool enabled = (flags & 2) != 0;
+    contexts_[i]->set_is_allocated(allocated);
+    contexts_[i]->set_is_enabled(enabled);
+    if (allocated) {
+      auto& bitmap = context_bitmap_.data();
+      bitmap[i / 64] &= ~(uint64_t(1) << (63 - (i % 64)));
+    }
+    any_enabled |= enabled;
+  }
+  std::memcpy(register_file_.values, registers.data(),
+              sizeof(register_file_.values));
+
+  if (cvars::use_dedicated_xma_thread && any_enabled && work_event_) {
+    work_event_->Set();
+  }
+  return true;
 }
 
 void XmaDecoder::Pause() {

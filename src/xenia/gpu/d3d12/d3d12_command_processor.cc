@@ -15,6 +15,7 @@
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/byte_stream.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -3311,6 +3312,147 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   return true;
 }
 
+CommandProcessor::SaveStateBackend D3D12CommandProcessor::GetSaveStateBackend()
+    const {
+  return SaveStateBackend::kD3D12;
+}
+
+bool D3D12CommandProcessor::Save(ByteStream* stream) {
+  // Make sure pending GPU readbacks and resolves are reflected in guest memory
+  // before the kernel and memory state are serialized.
+  FlushReadbackIfPending();
+  if (!CommandProcessor::Save(stream)) {
+    return false;
+  }
+  if (!SupportsSaveStateEdramSnapshot()) {
+    return !stream->has_error();
+  }
+
+  // The command processor is paused, so no other thread is using the D3D12
+  // submission state while capturing the EDRAM snapshot.
+  if (!BeginSubmission(false)) {
+    XELOGE(
+        "D3D12CommandProcessor::Save: failed to begin a submission for the "
+        "EDRAM snapshot");
+    return false;
+  }
+  if (!render_target_cache_->SubmitEdramSnapshotDownload()) {
+    EndSubmission(false);
+    XELOGE(
+        "D3D12CommandProcessor::Save: failed to submit the EDRAM snapshot "
+        "download");
+    return false;
+  }
+  if (!AwaitAllQueueOperationsCompletion()) {
+    XELOGE(
+        "D3D12CommandProcessor::Save: failed to await the EDRAM snapshot "
+        "download");
+    return false;
+  }
+  const size_t edram_size = render_target_cache_->edram_size_bytes();
+  std::vector<uint8_t> snapshot(edram_size);
+  bool snapshot_copied = false;
+  render_target_cache_->CompleteEdramSnapshotDownload(
+      [&](const void* data, size_t size) {
+        if (size == edram_size) {
+          std::memcpy(snapshot.data(), data, size);
+          snapshot_copied = true;
+        }
+      });
+  if (!snapshot_copied) {
+    XELOGE("D3D12CommandProcessor::Save: failed to read the EDRAM snapshot");
+    return false;
+  }
+  stream->Write<uint32_t>(static_cast<uint32_t>(snapshot.size()));
+  stream->Write(snapshot.data(), snapshot.size());
+  return !stream->has_error();
+}
+
+bool D3D12CommandProcessor::Restore(ByteStream* stream) {
+  if (!CommandProcessor::Restore(stream)) {
+    return false;
+  }
+
+  const size_t edram_size =
+      render_target_cache_ ? render_target_cache_->edram_size_bytes() : 0;
+  std::vector<uint8_t> edram_snapshot;
+  if (SupportsSaveStateEdramSnapshot()) {
+    uint32_t snapshot_size = stream->Read<uint32_t>();
+    if (stream->has_error() || snapshot_size != edram_size ||
+        snapshot_size > (64u << 20)) {
+      XELOGE(
+          "D3D12CommandProcessor::Restore: invalid EDRAM snapshot size {}",
+          snapshot_size);
+      return false;
+    }
+    edram_snapshot.resize(snapshot_size);
+    if (snapshot_size) {
+      stream->Read(edram_snapshot.data(), snapshot_size);
+    }
+    if (stream->has_error()) {
+      return false;
+    }
+  }
+
+  // Wait for any work submitted by the previous state and discard host-side
+  // resources derived from it.
+  if (!AwaitAllQueueOperationsCompletion()) {
+    XELOGE("D3D12CommandProcessor::Restore: failed to await GPU work");
+    return false;
+  }
+  ShutdownQueryResources();
+  ShutdownVIZQueryResources();
+  host_query_pool_.reset();
+  host_query_pool_ = std::make_unique<D3D12QueryPool>();
+
+  cache_clear_requested_ = true;
+  if (frame_open_) {
+    EndSubmission(true);
+  } else {
+    cache_clear_requested_ = false;
+    ClearHostCachesNow();
+  }
+  // Guest memory is replaced after this; never reuse cached host copies of
+  // shared memory pages from before the restore.
+  shared_memory_->InvalidateAll();
+  EnsureQueryResources();
+
+  if (!edram_snapshot.empty()) {
+    if (!BeginSubmission(true)) {
+      XELOGE(
+          "D3D12CommandProcessor::Restore: failed to begin a submission for "
+          "the EDRAM snapshot");
+      return false;
+    }
+    render_target_cache_->RestoreEdramSnapshot(edram_snapshot.data(),
+                                               edram_snapshot.size());
+    if (!AwaitAllQueueOperationsCompletion()) {
+      XELOGE(
+          "D3D12CommandProcessor::Restore: failed to upload the EDRAM "
+          "snapshot");
+      return false;
+    }
+  }
+
+  return !stream->has_error();
+}
+
+uint32_t D3D12CommandProcessor::GetSaveStateEdramTileCount() const {
+  return render_target_cache_ ? render_target_cache_->edram_tile_count() : 0;
+}
+
+uint32_t D3D12CommandProcessor::GetSaveStateDrawResolutionScaleX() const {
+  return render_target_cache_
+             ? render_target_cache_->draw_resolution_scale_x()
+             : 1;
+}
+
+uint32_t D3D12CommandProcessor::GetSaveStateDrawResolutionScaleY() const {
+  return render_target_cache_
+             ? render_target_cache_->draw_resolution_scale_y()
+             : 1;
+}
+
 void D3D12CommandProcessor::InitializeTrace() {
   CommandProcessor::InitializeTrace();
 
@@ -4042,36 +4184,7 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
 
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;
-
-      ClearCommandAllocatorCache();
-
-      ui::d3d12::util::ReleaseAndNull(scratch_buffer_);
-      scratch_buffer_size_ = 0;
-
-      if (bindless_resources_used_) {
-        texture_cache_bindless_sampler_map_.clear();
-        for (const auto& sampler_bindless_heap_overflowed :
-             sampler_bindless_heaps_overflowed_) {
-          sampler_bindless_heap_overflowed.first->Release();
-        }
-        sampler_bindless_heaps_overflowed_.clear();
-        sampler_bindless_heap_allocated_ = 0;
-      } else {
-        sampler_bindful_heap_pool_->ClearCache();
-        view_bindful_heap_pool_->ClearCache();
-      }
-      constant_buffer_pool_->ClearCache();
-
-      texture_cache_->ClearCache();
-
-      // Not clearing the root signatures as they're referenced by pipelines,
-      // which are not destroyed.
-
-      primitive_processor_->ClearCache();
-
-      render_target_cache_->ClearCache();
-
-      shared_memory_->ClearCache();
+      ClearHostCachesNow();
     }
   }
 
@@ -4080,6 +4193,46 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
 
 bool D3D12CommandProcessor::CanEndSubmissionImmediately() const {
   return !submission_open_ || !pipeline_cache_->IsCreatingPipelines();
+}
+
+void D3D12CommandProcessor::ClearHostCachesNow() {
+  ClearCommandAllocatorCache();
+
+  for (auto& pair : readback_buffers_) {
+    ui::d3d12::util::ReleaseAndNull(pair.second.buffers[0]);
+    ui::d3d12::util::ReleaseAndNull(pair.second.buffers[1]);
+  }
+  readback_buffers_.clear();
+  ui::d3d12::util::ReleaseAndNull(memexport_readback_buffer_);
+  memexport_readback_buffer_size_ = 0;
+
+  ui::d3d12::util::ReleaseAndNull(scratch_buffer_);
+  scratch_buffer_size_ = 0;
+
+  if (bindless_resources_used_) {
+    texture_cache_bindless_sampler_map_.clear();
+    for (const auto& sampler_bindless_heap_overflowed :
+         sampler_bindless_heaps_overflowed_) {
+      sampler_bindless_heap_overflowed.first->Release();
+    }
+    sampler_bindless_heaps_overflowed_.clear();
+    sampler_bindless_heap_allocated_ = 0;
+  } else {
+    sampler_bindful_heap_pool_->ClearCache();
+    view_bindful_heap_pool_->ClearCache();
+  }
+  constant_buffer_pool_->ClearCache();
+
+  texture_cache_->ClearCache();
+
+  // Not clearing the root signatures as they're referenced by pipelines,
+  // which are not destroyed.
+
+  primitive_processor_->ClearCache();
+
+  render_target_cache_->ClearCache();
+
+  shared_memory_->ClearCache();
 }
 
 void D3D12CommandProcessor::ClearCommandAllocatorCache() {

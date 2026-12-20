@@ -193,6 +193,20 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
 #endif
 
             while (frame_limiter_worker_running_) {
+              if (frame_limiter_pause_requested_.load()) {
+                // Park while the emulator is paused for a save state so no
+                // register writes, vblank interrupts or guest callbacks occur
+                // while state is being serialized or restored.
+                frame_limiter_parked_.store(true);
+                while (frame_limiter_pause_requested_.load() &&
+                       frame_limiter_worker_running_) {
+                  xe::threading::Sleep(std::chrono::milliseconds(1));
+                }
+                frame_limiter_parked_.store(false);
+                vblank_deadline_reset_ = true;
+                continue;
+              }
+
               ClearStaleFrameRate();
 
               // If there is no title running then there is no need for guest
@@ -649,16 +663,32 @@ void GraphicsSystem::BeginTracing() {
 void GraphicsSystem::EndTracing() { command_processor_->EndTracing(); }
 
 void GraphicsSystem::Pause() {
-  paused_ = true;
+  if (paused_.exchange(true)) {
+    return;
+  }
 
+  // Park the command processor while the vblank thread and the rest of the
+  // emulator keep running, so PM4 waits for guest or interrupt work can still
+  // be satisfied. Only then stop vblank interrupts.
   command_processor_->Pause();
+  frame_limiter_pause_requested_.store(true);
+  if (frame_limiter_worker_thread_ &&
+      frame_limiter_worker_thread_->thread() &&
+      !kernel::XThread::IsInThread(frame_limiter_worker_thread_.get())) {
+    while (!frame_limiter_parked_.load() && frame_limiter_worker_running_) {
+      xe::threading::Sleep(std::chrono::milliseconds(1));
+    }
+  }
 }
 
 void GraphicsSystem::Resume() {
-  paused_ = false;
-  vblank_deadline_reset_ = true;
-
+  if (!paused_.load()) {
+    return;
+  }
   command_processor_->Resume();
+  frame_limiter_pause_requested_.store(false);
+  vblank_deadline_reset_ = true;
+  paused_.store(false);
 }
 
 bool GraphicsSystem::Save(ByteStream* stream) {

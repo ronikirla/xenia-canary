@@ -87,7 +87,7 @@ class GraphicsSystem {
   void BeginTracing();
   void EndTracing();
 
-  bool is_paused() const { return paused_; }
+  bool is_paused() const { return paused_.load(); }
   void Pause();
   void Resume();
 
@@ -145,7 +145,9 @@ class GraphicsSystem {
   RegisterFile* register_file_;
   std::unique_ptr<CommandProcessor> command_processor_;
 
-  bool paused_ = false;
+  std::atomic<bool> paused_{false};
+  std::atomic<bool> frame_limiter_pause_requested_{false};
+  std::atomic<bool> frame_limiter_parked_{false};
   // Set on resume; the vblank thread starts its deadline from now.
   std::atomic<bool> vblank_deadline_reset_{false};
 

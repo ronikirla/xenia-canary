@@ -250,6 +250,10 @@ class XObject {
  protected:
   bool SaveObject(ByteStream* stream);
   bool RestoreObject(ByteStream* stream);
+  // Detaches a partially restored object from the object table and releases
+  // its creation reference. Use instead of a plain delete if RestoreObject
+  // already succeeded. May delete this.
+  void AbortRestore();
 
   // Called on successful wait.
   virtual void WaitCallback() {}
@@ -259,6 +263,14 @@ class XObject {
   // Creates the kernel object for guest code to use. Typically not needed.
   uint8_t* CreateNative(uint32_t size);
   void SetNativePointer(uint32_t native_ptr, bool uninitialized = false);
+
+  // Stops the destructor from freeing the guest object allocation. Used when
+  // the allocation belongs to a restored title memory image instead.
+  void DetachGuestObjectAllocation() {
+    allocated_guest_object_ = false;
+    guest_object_ptr_ = 0;
+    guest_object_type_ptr_.store(0);
+  }
 
   template <typename T>
   T* CreateNative() {

@@ -21,7 +21,12 @@
 #include "xenia/xbox.h"
 
 namespace xe {
+
+class ByteStream;
+
 namespace apu {
+
+constexpr fourcc_t kXmaSaveSignature = make_fourcc("XMAS");
 
 struct XMA_CONTEXT_DATA;
 
@@ -47,6 +52,9 @@ class XmaDecoder {
 
   uint32_t ReadRegister(uint32_t addr);
   void WriteRegister(uint32_t addr, uint32_t value);
+
+  bool Save(ByteStream* stream);
+  bool Restore(ByteStream* stream);
 
   bool is_paused() const { return paused_.load(std::memory_order_acquire); }
   void Pause();

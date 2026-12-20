@@ -61,9 +61,17 @@ class ObjectTable {
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
 
+  // Returns whether a handle refers to a slot that can be restored.
+  bool CanRestoreHandle(X_HANDLE handle) const;
   // Restores a XObject reference with a handle. Mainly for internal use - do
   // not use.
   X_STATUS RestoreHandle(X_HANDLE handle, XObject* object);
+  // Undoes RestoreHandle for an object whose restore failed afterwards.
+  void ForgetRestoredHandle(X_HANDLE handle, XObject* object);
+  // Clears references for guest slots whose object wasn't restored (such as
+  // unsupported object types skipped during save). Call once all objects have
+  // been restored.
+  void FinishRestore();
   template <typename T>
   object_ref<T> LookupObject(X_HANDLE handle, bool already_locked = false) {
     auto object = LookupObject(handle, already_locked);

@@ -10,6 +10,7 @@
 #include "xenia/apu/audio_system.h"
 
 #include <limits>
+#include <vector>
 
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/audio_driver.h"
@@ -380,7 +381,10 @@ bool AudioSystem::Save(ByteStream* stream) {
     stream->Write(client.wrapped_callback_arg);
   }
 
-  return true;
+  if (!xma_decoder_ || !xma_decoder_->Save(stream)) {
+    return false;
+  }
+  return !stream->has_error();
 }
 
 bool AudioSystem::Restore(ByteStream* stream) {
@@ -389,44 +393,73 @@ bool AudioSystem::Restore(ByteStream* stream) {
     return false;
   }
 
+  struct RestoredClient {
+    uint32_t id = 0;
+    uint32_t callback = 0;
+    uint32_t callback_arg = 0;
+    uint32_t wrapped_callback_arg = 0;
+  };
   uint32_t num_clients = stream->Read<uint32_t>();
+  if (stream->has_error() || num_clients > kMaximumClientCount) {
+    XELOGE("AudioSystem::Restore - Invalid client count {}", num_clients);
+    return false;
+  }
+  std::vector<RestoredClient> restored_clients(num_clients);
+  std::vector<bool> seen_clients(kMaximumClientCount, false);
   for (uint32_t i = 0; i < num_clients; i++) {
-    auto id = stream->Read<uint32_t>();
-    assert_true(id < kMaximumClientCount);
-
-    auto& client = clients_[id];
-
-    // Reset the semaphore and recreate the driver ourselves.
-    if (client.driver) {
-      UnregisterClient(id);
+    RestoredClient& restored = restored_clients[i];
+    restored.id = stream->Read<uint32_t>();
+    restored.callback = stream->Read<uint32_t>();
+    restored.callback_arg = stream->Read<uint32_t>();
+    restored.wrapped_callback_arg = stream->Read<uint32_t>();
+    if (stream->has_error() || restored.id >= kMaximumClientCount ||
+        seen_clients[restored.id]) {
+      XELOGE("AudioSystem::Restore - Invalid client id {}", restored.id);
+      return false;
     }
+    seen_clients[restored.id] = true;
+  }
 
-    client.callback = stream->Read<uint32_t>();
-    client.callback_arg = stream->Read<uint32_t>();
-    client.wrapped_callback_arg = stream->Read<uint32_t>();
+  // Replace any clients of the state being restored (normally already
+  // unregistered when the title was terminated).
+  UnregisterAllClients();
 
+  for (const RestoredClient& restored : restored_clients) {
+    const uint32_t id = restored.id;
+    auto& client = clients_[id];
+    client.callback = restored.callback;
+    client.callback_arg = restored.callback_arg;
+    client.wrapped_callback_arg = restored.wrapped_callback_arg;
     client.next_pump_us = 0;
     client.in_use = true;
 
     auto client_semaphore = client_semaphores_[id].get();
     auto ret = client_semaphore->Release(kMaximumQueuedFrames, nullptr);
-    assert_true(ret);
+    if (!ret) {
+      XELOGE("AudioSystem::Restore - Failed to reset client semaphore {}",
+             id);
+      return false;
+    }
 
     AudioDriver* driver = nullptr;
     auto status = CreateClientDriver(id, client_semaphore, &driver);
-    if (XFAILED(status)) {
+    if (XFAILED(status) || !driver) {
       XELOGE(
           "AudioSystem::Restore - Call to CreateDriver failed with status "
           "{:08X}",
           status);
+      client.in_use = false;
       return false;
     }
 
-    assert_not_null(driver);
     client.driver = driver;
   }
 
-  return true;
+  if (!xma_decoder_ || !xma_decoder_->Restore(stream)) {
+    XELOGE("AudioSystem::Restore - Failed to restore XMA decoder state");
+    return false;
+  }
+  return !stream->has_error();
 }
 
 void AudioSystem::Pause() {

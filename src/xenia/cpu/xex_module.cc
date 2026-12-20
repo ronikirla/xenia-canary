@@ -534,8 +534,9 @@ int XexModule::ReadImage(const void* xex_addr, size_t xex_length,
     return 0;
   }
 
-  memory()->LookupHeap(base_address_)->Reset();
-
+  // Do not reset the whole heap here: the XEX heap also holds kernel and XAM
+  // allocations below the title image, which must stay tracked so save states
+  // include them and release logic preserves them.
   aes_decrypt_buffer(
       key, reinterpret_cast<const uint8_t*>(xex_security_info()->aes_key), 16,
       session_key_, 16);

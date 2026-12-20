@@ -10,8 +10,10 @@
 #ifndef XENIA_APP_EMULATOR_WINDOW_H_
 #define XENIA_APP_EMULATOR_WINDOW_H_
 
+#include <atomic>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "xenia/app/profile_dialogs.h"
 #include "xenia/emulator.h"
@@ -283,6 +285,18 @@ class EmulatorWindow {
   void ShowFAQ();
   void ShowBuildCommit();
 
+  // Save states.
+  void SaveStateToCurrentSlot();
+  void LoadStateFromCurrentSlot();
+  void SaveStateToSlot(int32_t slot);
+  void LoadStateFromSlot(int32_t slot);
+  void SaveStateToFile();
+  void LoadStateFromFile();
+  std::filesystem::path GetSaveStateSlotPath(int32_t slot) const;
+  void RunSaveStateOperation(const std::filesystem::path& path, bool save);
+  void ShowSaveStateNotification(bool success, const std::string& title,
+                                 const std::string& message);
+
   EmulatorWindow::ControllerHotKey ProcessControllerHotkey(int buttons);
   void VibrateController(xe::hid::InputSystem* input_sys, uint32_t user_index,
                          bool vibrate = true);
@@ -321,6 +335,11 @@ class EmulatorWindow {
   std::string base_title_;
   bool initializing_shader_storage_ = false;
 
+
+  std::thread save_state_operation_thread_;
+  std::atomic<bool> save_state_operation_in_progress_{false};
+  std::shared_ptr<std::atomic<bool>> save_state_window_alive_ =
+      std::make_shared<std::atomic<bool>>(true);
   std::atomic<bool> frame_rate_update_pending_ = false;
 
   std::unique_ptr<DisplayConfigDialog> display_config_dialog_;

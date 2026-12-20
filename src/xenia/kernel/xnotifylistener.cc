@@ -90,17 +90,21 @@ bool XNotifyListener::DequeueNotification(XNotificationID id,
 }
 
 bool XNotifyListener::Save(ByteStream* stream) {
-  SaveObject(stream);
+  if (!SaveObject(stream)) {
+    return false;
+  }
 
+  auto global_lock = global_critical_region_.Acquire();
   stream->Write(mask_);
+  stream->Write(is_system_);
   stream->Write(max_version_);
-  stream->Write(notifications_.size());
-  for (auto pair : notifications_) {
+  stream->Write<uint32_t>(notifications_.size());
+  for (const auto& pair : notifications_) {
     stream->Write<uint32_t>(pair.first);
     stream->Write<uint32_t>(pair.second);
   }
 
-  return true;
+  return !stream->has_error();
 }
 
 object_ref<XNotifyListener> XNotifyListener::Restore(KernelState* kernel_state,
@@ -108,19 +112,36 @@ object_ref<XNotifyListener> XNotifyListener::Restore(KernelState* kernel_state,
   auto notify = new XNotifyListener(nullptr);
   notify->kernel_state_ = kernel_state;
 
-  notify->RestoreObject(stream);
+  if (!notify->RestoreObject(stream)) {
+    delete notify;
+    return nullptr;
+  }
 
   auto mask = stream->Read<uint64_t>();
   auto is_system = stream->Read<uint32_t>();
   auto max_version = stream->Read<uint32_t>();
-  notify->Initialize(mask, is_system, max_version);
-
-  auto notification_count_ = stream->Read<size_t>();
-  for (size_t i = 0; i < notification_count_; i++) {
+  uint32_t notification_count = stream->Read<uint32_t>();
+  if (stream->has_error() || notification_count > 65536) {
+    notify->AbortRestore();
+    return nullptr;
+  }
+  std::vector<std::pair<XNotificationID, uint32_t>> notifications;
+  notifications.reserve(notification_count);
+  for (uint32_t i = 0; i < notification_count; i++) {
     std::pair<XNotificationID, uint32_t> pair;
     pair.first = stream->Read<uint32_t>();
     pair.second = stream->Read<uint32_t>();
-    notify->notifications_.push_back(pair);
+    notifications.push_back(pair);
+  }
+  if (stream->has_error()) {
+    notify->AbortRestore();
+    return nullptr;
+  }
+
+  notify->Initialize(mask, is_system, max_version);
+  notify->notifications_ = std::move(notifications);
+  if (!notify->notifications_.empty()) {
+    notify->wait_handle_->Set();
   }
 
   return object_ref<XNotifyListener>(notify);

@@ -10,6 +10,7 @@
 #include "xenia/kernel/xtimer.h"
 
 #include "third_party/date/include/date/tz.h"
+#include "xenia/base/byte_stream.h"
 #include "xenia/base/chrono.h"
 #include "xenia/base/logging.h"
 #include "xenia/cpu/thread_state.h"
@@ -26,6 +27,7 @@ XTimer::~XTimer() = default;
 
 void XTimer::Initialize(uint32_t timer_type) {
   assert_false(timer_);
+  timer_type_ = timer_type;
   switch (timer_type) {
     case 0:  // NotificationTimer
       timer_ = xe::threading::Timer::CreateManualResetTimer();
@@ -42,10 +44,27 @@ void XTimer::Initialize(uint32_t timer_type) {
 
 X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
                           uint32_t routine, uint32_t routine_arg, bool resume) {
+  return SetTimerInternal(due_time, period_ms, routine, routine_arg, resume,
+                          XThread::GetCurrentThread());
+}
+
+X_STATUS XTimer::SetTimerInternal(int64_t due_time, uint32_t period_ms,
+                                  uint32_t routine, uint32_t routine_arg,
+                                  bool resume, XThread* callback_thread) {
   using xe::chrono::WinSystemClock;
   using xe::chrono::XSystemClock;
 
   std::lock_guard<std::mutex> lock(timer_lock_);
+
+  restore_pending_arm_ = false;
+
+  // Stash routine for callback.
+  callback_thread_ = callback_thread;
+  callback_routine_ = routine;
+  callback_routine_arg_ = routine_arg;
+  due_time_ = due_time;
+  period_ms_ = period_ms;
+  is_set_ = true;
 
   period_ms = Clock::ScaleGuestDurationMillis(period_ms);
   WinSystemClock::time_point due_tp;
@@ -59,11 +78,6 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
     due_tp =
         date::clock_cast<WinSystemClock>(std::max(due, XSystemClock::now()));
   }
-
-  // Stash routine for callback.
-  callback_thread_ = XThread::GetCurrentThread();
-  callback_routine_ = routine;
-  callback_routine_arg_ = routine_arg;
 
   // This callback will only be issued when the timer is fired.
   // Capture values by value to avoid racing with a future SetTimer() call.
@@ -123,7 +137,105 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
 
 X_STATUS XTimer::Cancel() {
   std::lock_guard<std::mutex> lock(timer_lock_);
+  restore_pending_arm_ = false;
+  is_set_ = false;
   return timer_->Cancel() ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+}
+
+bool XTimer::Save(ByteStream* stream) {
+  if (!timer_ || !SaveObject(stream)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(timer_lock_);
+  uint32_t callback_thread_handle =
+      callback_thread_ ? callback_thread_->handle() : 0;
+  stream->Write<uint32_t>(timer_type_);
+  stream->Write<uint32_t>(callback_thread_handle);
+  stream->Write<uint32_t>(callback_routine_);
+  stream->Write<uint32_t>(callback_routine_arg_);
+  stream->Write<uint8_t>(is_set_ ? 1 : 0);
+  stream->Write<int64_t>(due_time_);
+  stream->Write<uint32_t>(period_ms_);
+  return !stream->has_error();
+}
+
+object_ref<XTimer> XTimer::Restore(KernelState* kernel_state,
+                                   ByteStream* stream) {
+  auto timer = new XTimer(nullptr);
+  timer->kernel_state_ = kernel_state;
+  if (!timer->RestoreObject(stream)) {
+    delete timer;
+    return nullptr;
+  }
+
+  uint32_t timer_type = stream->Read<uint32_t>();
+  uint32_t callback_thread_handle = stream->Read<uint32_t>();
+  uint32_t callback_routine = stream->Read<uint32_t>();
+  uint32_t callback_routine_arg = stream->Read<uint32_t>();
+  bool is_set = stream->Read<uint8_t>() != 0;
+  int64_t due_time = stream->Read<int64_t>();
+  uint32_t period_ms = stream->Read<uint32_t>();
+  if (stream->has_error() || timer_type > 1) {
+    timer->AbortRestore();
+    return nullptr;
+  }
+
+  timer->Initialize(timer_type);
+  if (!timer->timer_) {
+    timer->AbortRestore();
+    return nullptr;
+  }
+  timer->callback_routine_ = callback_routine;
+  timer->callback_routine_arg_ = callback_routine_arg;
+
+  timer->due_time_ = due_time;
+  timer->period_ms_ = period_ms;
+  timer->restored_callback_thread_handle_ = callback_thread_handle;
+  if (callback_thread_handle) {
+    auto callback_thread =
+        kernel_state->object_table()->LookupObject<XThread>(
+            callback_thread_handle);
+    if (callback_thread) {
+      timer->callback_thread_ = callback_thread.get();
+    } else if (is_set && callback_routine) {
+      XELOGW(
+          "XTimer {:08X}: callback thread {:08X} was not restored, leaving "
+          "timer unscheduled",
+          timer->handle(), callback_thread_handle);
+      is_set = false;
+    }
+  }
+  timer->is_set_ = is_set;
+  timer->restore_pending_arm_ = is_set;
+
+  return object_ref<XTimer>(timer);
+}
+
+void XTimer::ArmRestoredTimer() {
+  if (!restore_pending_arm_) {
+    return;
+  }
+  restore_pending_arm_ = false;
+  if (!is_set_ || !timer_) {
+    return;
+  }
+
+  object_ref<XThread> callback_thread;
+  if (restored_callback_thread_handle_) {
+    callback_thread = kernel_state_->object_table()->LookupObject<XThread>(
+        restored_callback_thread_handle_);
+  }
+  if (callback_routine_ && !callback_thread) {
+    XELOGW(
+        "XTimer {:08X}: callback thread {:08X} is unavailable; timer not "
+        "rearmed",
+        handle(), restored_callback_thread_handle_);
+    callback_thread_ = nullptr;
+    return;
+  }
+
+  SetTimerInternal(due_time_, period_ms_, callback_routine_,
+                   callback_routine_arg_, false, callback_thread.get());
 }
 
 }  // namespace kernel

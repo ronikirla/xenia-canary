@@ -70,28 +70,34 @@ bool XSemaphore::ReleaseSemaphore(int32_t release_count,
 }
 
 bool XSemaphore::Save(ByteStream* stream) {
-  if (!SaveObject(stream)) {
+  if (!semaphore_ || !SaveObject(stream)) {
     return false;
   }
 
   // Get the free number of slots from the semaphore.
   uint32_t free_count = 0;
-  while (
-      threading::Wait(semaphore_.get(), false, std::chrono::milliseconds(0)) ==
-      threading::WaitResult::kSuccess) {
-    free_count++;
+  {
+    std::lock_guard<std::mutex> lock(count_lock_);
+    free_count = 0;
+    while (threading::Wait(semaphore_.get(), false,
+                           std::chrono::milliseconds(0)) ==
+           threading::WaitResult::kSuccess) {
+      free_count++;
+    }
+
+    // Restore the semaphore back to its previous count.
+    if (free_count) {
+      semaphore_->Release(static_cast<int32_t>(free_count), nullptr);
+    }
   }
 
   XELOGD("XSemaphore {:08X} (count {}/{})", handle(), free_count,
          maximum_count_);
 
-  // Restore the semaphore back to its previous count.
-  semaphore_->Release(free_count, nullptr);
-
   stream->Write(maximum_count_);
   stream->Write(free_count);
 
-  return true;
+  return !stream->has_error();
 }
 
 void XSemaphore::WaitCallback() {
@@ -147,17 +153,26 @@ object_ref<XSemaphore> XSemaphore::Restore(KernelState* kernel_state,
   sem->kernel_state_ = kernel_state;
 
   if (!sem->RestoreObject(stream)) {
+    delete sem;
     return nullptr;
   }
 
   sem->maximum_count_ = stream->Read<uint32_t>();
   auto free_count = stream->Read<uint32_t>();
+  if (stream->has_error() || free_count > sem->maximum_count_) {
+    sem->AbortRestore();
+    return nullptr;
+  }
   XELOGD("XSemaphore {:08X} (count {}/{})", sem->handle(), free_count,
          sem->maximum_count_);
 
   sem->semaphore_ =
-      threading::Semaphore::Create(free_count, sem->maximum_count_);
-  assert_not_null(sem->semaphore_);
+      threading::Semaphore::Create(static_cast<int32_t>(free_count),
+                                   static_cast<int32_t>(sem->maximum_count_));
+  if (!sem->semaphore_) {
+    sem->AbortRestore();
+    return nullptr;
+  }
   sem->host_count_ = static_cast<int32_t>(free_count);
 
   return object_ref<XSemaphore>(sem);

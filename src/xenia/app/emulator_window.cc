@@ -9,6 +9,8 @@
 
 #include "xenia/app/emulator_window.h"
 
+#include <algorithm>
+#include <cctype>
 #include <regex>
 
 #include "third_party/imgui/imgui.h"
@@ -28,6 +30,7 @@
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/debugging.h"
+#include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
@@ -157,6 +160,23 @@ DEFINE_bool(disable_doubleclick_fullscreen, false,
             "causes Xenia to enter fullscreen mode.",
             "General");
 
+DEFINE_int32(save_state_slot, 1,
+             "Save state slot used by the Save State and Load State hotkeys.",
+             "General");
+DEFINE_int32(save_state_slot_count, 5,
+             "Number of save state slots available in the State menu.",
+             "General");
+DEFINE_string(
+    save_state_save_hotkey, "F7",
+    "Keyboard hotkey to save a state to the current slot (for example F7 or "
+    "Ctrl+F7).",
+    "General");
+DEFINE_string(
+    save_state_load_hotkey, "F8",
+    "Keyboard hotkey to load a state from the current slot (for example F8 or "
+    "Ctrl+F8).",
+    "General");
+
 namespace xe {
 namespace app {
 
@@ -170,6 +190,142 @@ using namespace xe::gpu;
 
 constexpr std::string_view kRecentlyPlayedTitlesFilename = "recent.toml";
 constexpr std::string_view kBaseTitle = "Xenia-canary";
+
+namespace {
+
+std::string ToUpperAscii(std::string value) {
+  std::transform(value.begin(), value.end(), value.begin(),
+                 [](unsigned char c) { return char(std::toupper(c)); });
+  return value;
+}
+
+std::string TrimHotkeyToken(const std::string& token) {
+  size_t begin = 0;
+  while (begin < token.size() &&
+         std::isspace(static_cast<unsigned char>(token[begin]))) {
+    ++begin;
+  }
+  size_t end = token.size();
+  while (end > begin &&
+         std::isspace(static_cast<unsigned char>(token[end - 1]))) {
+    --end;
+  }
+  return token.substr(begin, end - begin);
+}
+
+bool ParseSaveStateHotkey(const std::string& spec, ui::VirtualKey* out_key,
+                          bool* out_ctrl, bool* out_shift, bool* out_alt) {
+  *out_key = ui::VirtualKey::kNone;
+  *out_ctrl = false;
+  *out_shift = false;
+  *out_alt = false;
+  if (spec.empty()) {
+    return false;
+  }
+
+  std::vector<std::string> tokens;
+  std::string current;
+  for (char c : spec) {
+    if (c == '+') {
+      tokens.push_back(TrimHotkeyToken(current));
+      current.clear();
+    } else {
+      current.push_back(c);
+    }
+  }
+  tokens.push_back(TrimHotkeyToken(current));
+  if (tokens.empty() || tokens.back().empty()) {
+    return false;
+  }
+  for (size_t i = 0; i + 1 < tokens.size(); ++i) {
+    std::string modifier = ToUpperAscii(tokens[i]);
+    if (modifier == "CTRL" || modifier == "CONTROL") {
+      *out_ctrl = true;
+    } else if (modifier == "SHIFT") {
+      *out_shift = true;
+    } else if (modifier == "ALT") {
+      *out_alt = true;
+    } else {
+      return false;
+    }
+  }
+
+  std::string key = ToUpperAscii(tokens.back());
+  if (key.size() == 1) {
+    char c = key[0];
+    if (c >= 'A' && c <= 'Z') {
+      *out_key = static_cast<ui::VirtualKey>(c);
+      return true;
+    }
+    if (c >= '0' && c <= '9') {
+      *out_key = static_cast<ui::VirtualKey>(c);
+      return true;
+    }
+    return false;
+  }
+
+  struct NamedKey {
+    const char* name;
+    ui::VirtualKey key;
+  };
+  static constexpr NamedKey kNamedKeys[] = {
+      {"F1", ui::VirtualKey::kF1},     {"F2", ui::VirtualKey::kF2},
+      {"F3", ui::VirtualKey::kF3},     {"F4", ui::VirtualKey::kF4},
+      {"F5", ui::VirtualKey::kF5},     {"F6", ui::VirtualKey::kF6},
+      {"F7", ui::VirtualKey::kF7},     {"F8", ui::VirtualKey::kF8},
+      {"F9", ui::VirtualKey::kF9},     {"F10", ui::VirtualKey::kF10},
+      {"F11", ui::VirtualKey::kF11},   {"F12", ui::VirtualKey::kF12},
+      {"F13", ui::VirtualKey::kF13},   {"F14", ui::VirtualKey::kF14},
+      {"F15", ui::VirtualKey::kF15},   {"F16", ui::VirtualKey::kF16},
+      {"F17", ui::VirtualKey::kF17},   {"F18", ui::VirtualKey::kF18},
+      {"F19", ui::VirtualKey::kF19},   {"F20", ui::VirtualKey::kF20},
+      {"F21", ui::VirtualKey::kF21},   {"F22", ui::VirtualKey::kF22},
+      {"F23", ui::VirtualKey::kF23},   {"F24", ui::VirtualKey::kF24},
+      {"ESC", ui::VirtualKey::kEscape}, {"ESCAPE", ui::VirtualKey::kEscape},
+      {"TAB", ui::VirtualKey::kTab},   {"SPACE", ui::VirtualKey::kSpace},
+      {"ENTER", ui::VirtualKey::kReturn}, {"RETURN", ui::VirtualKey::kReturn},
+      {"BACKSPACE", ui::VirtualKey::kBack}, {"BACK", ui::VirtualKey::kBack},
+      {"UP", ui::VirtualKey::kUp},     {"DOWN", ui::VirtualKey::kDown},
+      {"LEFT", ui::VirtualKey::kLeft}, {"RIGHT", ui::VirtualKey::kRight},
+      {"HOME", ui::VirtualKey::kHome}, {"END", ui::VirtualKey::kEnd},
+      {"PGUP", ui::VirtualKey::kPrior}, {"PAGEUP", ui::VirtualKey::kPrior},
+      {"PGDN", ui::VirtualKey::kNext}, {"PAGEDOWN", ui::VirtualKey::kNext},
+      {"INSERT", ui::VirtualKey::kInsert}, {"DELETE", ui::VirtualKey::kDelete},
+      {"DEL", ui::VirtualKey::kDelete}, {"PAUSE", ui::VirtualKey::kPause},
+      {"NUMPAD0", ui::VirtualKey::kNumpad0},
+      {"NUMPAD1", ui::VirtualKey::kNumpad1},
+      {"NUMPAD2", ui::VirtualKey::kNumpad2},
+      {"NUMPAD3", ui::VirtualKey::kNumpad3},
+      {"NUMPAD4", ui::VirtualKey::kNumpad4},
+      {"NUMPAD5", ui::VirtualKey::kNumpad5},
+      {"NUMPAD6", ui::VirtualKey::kNumpad6},
+      {"NUMPAD7", ui::VirtualKey::kNumpad7},
+      {"NUMPAD8", ui::VirtualKey::kNumpad8},
+      {"NUMPAD9", ui::VirtualKey::kNumpad9},
+  };
+  for (const NamedKey& named_key : kNamedKeys) {
+    if (key == named_key.name) {
+      *out_key = named_key.key;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool MatchesSaveStateHotkey(const std::string& spec,
+                            const ui::KeyEvent& e) {
+  ui::VirtualKey key = ui::VirtualKey::kNone;
+  bool ctrl = false;
+  bool shift = false;
+  bool alt = false;
+  if (!ParseSaveStateHotkey(spec, &key, &ctrl, &shift, &alt)) {
+    return false;
+  }
+  return e.virtual_key() == key && e.is_ctrl_pressed() == ctrl &&
+         e.is_shift_pressed() == shift && e.is_alt_pressed() == alt;
+}
+
+}  // namespace
 
 EmulatorWindow::EmulatorWindow(Emulator* emulator,
                                ui::WindowedAppContext& app_context,
@@ -213,6 +369,10 @@ std::unique_ptr<EmulatorWindow> EmulatorWindow::Create(
 }
 
 EmulatorWindow::~EmulatorWindow() {
+  save_state_window_alive_->store(false);
+  if (save_state_operation_thread_.joinable()) {
+    save_state_operation_thread_.join();
+  }
   // Notify the ImGui drawer that the immediate drawer is being destroyed.
   ShutdownGraphicsSystemPresenterPainting();
 }
@@ -817,6 +977,42 @@ bool EmulatorWindow::Initialize() {
   }
   main_menu->AddChild(std::move(file_menu));
 
+  // State menu.
+  auto state_menu = MenuItem::Create(MenuItem::Type::kPopup, "&State");
+  {
+    state_menu->AddChild(MenuItem::Create(
+        MenuItem::Type::kString, "&Save State", cvars::save_state_save_hotkey,
+        std::bind(&EmulatorWindow::SaveStateToCurrentSlot, this)));
+    state_menu->AddChild(MenuItem::Create(
+        MenuItem::Type::kString, "&Load State", cvars::save_state_load_hotkey,
+        std::bind(&EmulatorWindow::LoadStateFromCurrentSlot, this)));
+    state_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
+    state_menu->AddChild(MenuItem::Create(
+        MenuItem::Type::kString, "Save to &File...",
+        std::bind(&EmulatorWindow::SaveStateToFile, this)));
+    state_menu->AddChild(MenuItem::Create(
+        MenuItem::Type::kString, "Load from F&ile...",
+        std::bind(&EmulatorWindow::LoadStateFromFile, this)));
+    state_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
+    const int32_t slot_count =
+        std::clamp(cvars::save_state_slot_count, 1, 100);
+    auto save_slot_menu =
+        MenuItem::Create(MenuItem::Type::kPopup, "&Save Slot");
+    auto load_slot_menu =
+        MenuItem::Create(MenuItem::Type::kPopup, "&Load Slot");
+    for (int32_t slot = 1; slot <= slot_count; ++slot) {
+      save_slot_menu->AddChild(MenuItem::Create(
+          MenuItem::Type::kString, fmt::format("Slot {}", slot),
+          [this, slot]() { SaveStateToSlot(slot); }));
+      load_slot_menu->AddChild(MenuItem::Create(
+          MenuItem::Type::kString, fmt::format("Slot {}", slot),
+          [this, slot]() { LoadStateFromSlot(slot); }));
+    }
+    state_menu->AddChild(std::move(save_slot_menu));
+    state_menu->AddChild(std::move(load_slot_menu));
+  }
+  main_menu->AddChild(std::move(state_menu));
+
   // Profile Menu
   auto profile_menu = MenuItem::Create(MenuItem::Type::kPopup, "&Profile");
   {
@@ -1081,6 +1277,17 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
     return;
   }
 
+  if (MatchesSaveStateHotkey(cvars::save_state_save_hotkey, e)) {
+    SaveStateToCurrentSlot();
+    e.set_handled(true);
+    return;
+  }
+  if (MatchesSaveStateHotkey(cvars::save_state_load_hotkey, e)) {
+    LoadStateFromCurrentSlot();
+    e.set_handled(true);
+    return;
+  }
+
   switch (e.virtual_key()) {
     case ui::VirtualKey::kO: {
       if (!e.is_ctrl_pressed()) {
@@ -1126,21 +1333,6 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
       }
       SetFullscreen(false);
     } break;
-
-#ifdef DEBUG
-    case ui::VirtualKey::kF7: {
-      // Save to file
-      // TODO: Choose path based on user input, or from options
-      // TODO: Spawn a new thread to do this.
-      emulator()->SaveToFile("test.sav");
-    } break;
-    case ui::VirtualKey::kF8: {
-      // Restore from file
-      // TODO: Choose path from user
-      // TODO: Spawn a new thread to do this.
-      emulator()->RestoreFromFile("test.sav");
-    } break;
-#endif  // #ifdef DEBUG
 
     case ui::VirtualKey::kPause: {
       CpuBreakIntoDebugger();
@@ -1694,6 +1886,179 @@ void EmulatorWindow::GpuTraceFrame() {
 
 void EmulatorWindow::GpuClearCaches() {
   emulator()->graphics_system()->ClearCaches();
+}
+
+std::filesystem::path EmulatorWindow::GetSaveStateSlotPath(
+    int32_t slot) const {
+  if (!emulator_ || !emulator_->title_id()) {
+    return {};
+  }
+  if (slot < 1) {
+    slot = 1;
+  }
+  return emulator_->storage_root() / "savestates" /
+         fmt::format("{:08X}", emulator_->title_id()) /
+         fmt::format("slot{}.sav", slot);
+}
+
+void EmulatorWindow::SaveStateToCurrentSlot() {
+  SaveStateToSlot(cvars::save_state_slot);
+}
+
+void EmulatorWindow::LoadStateFromCurrentSlot() {
+  LoadStateFromSlot(cvars::save_state_slot);
+}
+
+void EmulatorWindow::SaveStateToSlot(int32_t slot) {
+  const int32_t max_slot = std::max(1, cvars::save_state_slot_count);
+  if (slot < 1 || slot > max_slot) {
+    ShowSaveStateNotification(
+        false, "Save State Failed",
+        fmt::format("Save state slot {} is out of range (valid slots: 1-{}).",
+                    slot, max_slot));
+    return;
+  }
+  std::string reason;
+  if (!emulator_->CanSaveState(&reason)) {
+    ShowSaveStateNotification(false, "Save State Failed", reason);
+    return;
+  }
+  auto path = GetSaveStateSlotPath(slot);
+  if (path.empty()) {
+    ShowSaveStateNotification(false, "Save State Failed",
+                              "No title is running.");
+    return;
+  }
+  RunSaveStateOperation(path, true);
+}
+
+void EmulatorWindow::LoadStateFromSlot(int32_t slot) {
+  const int32_t max_slot = std::max(1, cvars::save_state_slot_count);
+  if (slot < 1 || slot > max_slot) {
+    ShowSaveStateNotification(
+        false, "Load State Failed",
+        fmt::format("Save state slot {} is out of range (valid slots: 1-{}).",
+                    slot, max_slot));
+    return;
+  }
+  std::string reason;
+  if (!emulator_->CanRestoreState(&reason)) {
+    ShowSaveStateNotification(false, "Load State Failed", reason);
+    return;
+  }
+  auto path = GetSaveStateSlotPath(slot);
+  if (path.empty()) {
+    ShowSaveStateNotification(false, "Load State Failed",
+                              "No title is running.");
+    return;
+  }
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    ShowSaveStateNotification(
+        false, "Load State Failed",
+        fmt::format("No save state is stored in slot {}.", slot));
+    return;
+  }
+  RunSaveStateOperation(path, false);
+}
+
+void EmulatorWindow::SaveStateToFile() {
+  std::string reason;
+  if (!emulator_->CanSaveState(&reason)) {
+    ShowSaveStateNotification(false, "Save State Failed", reason);
+    return;
+  }
+  auto file_picker = xe::ui::FilePicker::Create();
+  file_picker->set_mode(xe::ui::FilePicker::Mode::kSave);
+  file_picker->set_type(xe::ui::FilePicker::Type::kFile);
+  file_picker->set_title("Save State");
+  file_picker->set_default_extension("sav");
+  file_picker->set_file_name(
+      fmt::format("{:08X}.sav", emulator_->title_id()));
+  file_picker->set_extensions({{"Xenia Save State (*.sav)", "*.sav"},
+                               {"All Files (*.*)", "*.*"}});
+  if (!file_picker->Show(window_.get()) ||
+      file_picker->selected_files().empty()) {
+    return;
+  }
+  RunSaveStateOperation(file_picker->selected_files()[0], true);
+}
+
+void EmulatorWindow::LoadStateFromFile() {
+  std::string reason;
+  if (!emulator_->CanRestoreState(&reason)) {
+    ShowSaveStateNotification(false, "Load State Failed", reason);
+    return;
+  }
+  auto file_picker = xe::ui::FilePicker::Create();
+  file_picker->set_mode(xe::ui::FilePicker::Mode::kOpen);
+  file_picker->set_type(xe::ui::FilePicker::Type::kFile);
+  file_picker->set_title("Load State");
+  file_picker->set_extensions({{"Xenia Save State (*.sav)", "*.sav"},
+                               {"All Files (*.*)", "*.*"}});
+  if (!file_picker->Show(window_.get()) ||
+      file_picker->selected_files().empty()) {
+    return;
+  }
+  RunSaveStateOperation(file_picker->selected_files()[0], false);
+}
+
+void EmulatorWindow::ShowSaveStateNotification(bool success,
+                                               const std::string& title,
+                                               const std::string& message) {
+  if (!success) {
+    XELOGE("{}: {}", title, message);
+  }
+  if (!imgui_drawer_) {
+    return;
+  }
+  if (success) {
+    new xe::ui::HostNotificationWindow(imgui_drawer(), title, message, 0);
+  } else {
+    xe::ui::ImGuiDialog::ShowMessageBox(imgui_drawer_.get(), title, message);
+  }
+}
+
+void EmulatorWindow::RunSaveStateOperation(const std::filesystem::path& path,
+                                           bool save) {
+  if (save_state_operation_in_progress_.exchange(true)) {
+    ShowSaveStateNotification(
+        false, save ? "Save State Failed" : "Load State Failed",
+        "A save state operation is already in progress.");
+    return;
+  }
+  if (save_state_operation_thread_.joinable()) {
+    save_state_operation_thread_.join();
+  }
+  auto alive = save_state_window_alive_;
+  Emulator* emulator = emulator_;
+  save_state_operation_thread_ = std::thread([this, alive, emulator, path,
+                                              save]() {
+    std::string error;
+    bool ok = save ? emulator->SaveToFile(path, &error)
+                   : emulator->RestoreFromFile(path, &error);
+    const std::string path_string = xe::path_to_utf8(path);
+    std::string title;
+    std::string message;
+    if (ok) {
+      title = save ? "Save State Saved" : "Save State Loaded";
+      message = save ? fmt::format("Saved state to {}", path_string)
+                     : fmt::format("Loaded state from {}", path_string);
+    } else {
+      title = save ? "Save State Failed" : "Load State Failed";
+      message = error.empty() ? "Unknown error." : error;
+    }
+    app_context_.CallInUIThread([this, alive, ok, title, message]() {
+      if (!alive->load()) {
+        return;
+      }
+      save_state_operation_in_progress_.store(false);
+      ShowSaveStateNotification(ok, title, message);
+      if (ok) {
+        UpdateTitle();
+      }
+    });
+  });
 }
 
 void EmulatorWindow::SetFullscreen(bool fullscreen_) {

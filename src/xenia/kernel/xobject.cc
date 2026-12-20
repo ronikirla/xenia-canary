@@ -16,12 +16,14 @@
 #include "xenia/kernel/xenumerator.h"
 #include "xenia/kernel/xevent.h"
 #include "xenia/kernel/xfile.h"
+#include "xenia/kernel/xiocompletion.h"
 #include "xenia/kernel/xmodule.h"
 #include "xenia/kernel/xmutant.h"
 #include "xenia/kernel/xnotifylistener.h"
 #include "xenia/kernel/xsemaphore.h"
 #include "xenia/kernel/xsymboliclink.h"
 #include "xenia/kernel/xthread.h"
+#include "xenia/kernel/xtimer.h"
 #include "xenia/xbox.h"
 
 namespace xe {
@@ -121,27 +123,84 @@ bool XObject::SaveObject(ByteStream* stream) {
   stream->Write<uint32_t>(allocated_guest_object_);
   stream->Write<uint32_t>(guest_object_ptr_);
   stream->Write<uint32_t>(guest_object_type_ptr_.load());
+  stream->Write<uint32_t>(priority_increment_);
+  stream->Write(name_);
 
   stream->Write(uint32_t(handles_.size()));
-  stream->Write(&handles_[0], handles_.size() * sizeof(X_HANDLE));
+  if (!handles_.empty()) {
+    stream->Write(handles_.data(), handles_.size() * sizeof(X_HANDLE));
+  }
 
-  return true;
+  return !stream->has_error();
 }
 
 bool XObject::RestoreObject(ByteStream* stream) {
   allocated_guest_object_ = stream->Read<uint32_t>() > 0;
   guest_object_ptr_ = stream->Read<uint32_t>();
   guest_object_type_ptr_.store(stream->Read<uint32_t>());
+  priority_increment_ = stream->Read<uint32_t>();
+  name_ = stream->Read<std::string>();
+  if (stream->has_error()) {
+    return false;
+  }
 
-  handles_.resize(stream->Read<uint32_t>());
-  stream->Read(&handles_[0], handles_.size() * sizeof(X_HANDLE));
+  uint32_t handle_count = stream->Read<uint32_t>();
+  if (stream->has_error() || handle_count > 65536) {
+    handles_.clear();
+    return false;
+  }
+  handles_.resize(handle_count);
+  if (handle_count) {
+    stream->Read(handles_.data(), handles_.size() * sizeof(X_HANDLE));
+  }
+  if (stream->has_error()) {
+    handles_.clear();
+    return false;
+  }
+
+  // Validate all handles against the restored table before attaching any, so
+  // a corrupt stream can't leave entries pointing to a partially restored
+  // object.
+  auto object_table = kernel_state_->object_table();
+  for (X_HANDLE handle : handles_) {
+    if (!object_table->CanRestoreHandle(handle)) {
+      handles_.clear();
+      return false;
+    }
+  }
 
   // Restore our pointer to our handles in the object table.
-  for (size_t i = 0; i < handles_.size(); i++) {
-    kernel_state_->object_table()->RestoreHandle(handles_[i], this);
+  size_t restored_handle_count = 0;
+  for (X_HANDLE handle : handles_) {
+    if (XFAILED(object_table->RestoreHandle(handle, this))) {
+      for (size_t i = 0; i < restored_handle_count; i++) {
+        object_table->ForgetRestoredHandle(handles_[i], this);
+      }
+      handles_.clear();
+      return false;
+    }
+    ++restored_handle_count;
+  }
+
+  if (!name_.empty() && !handles_.empty()) {
+    object_table->AddNameMapping(name_, handles_[0]);
   }
 
   return true;
+}
+
+void XObject::AbortRestore() {
+  if (kernel_state_) {
+    auto object_table = kernel_state_->object_table();
+    if (!name_.empty() && !handles_.empty()) {
+      object_table->RemoveNameMapping(name_);
+    }
+    for (X_HANDLE handle : handles_) {
+      object_table->ForgetRestoredHandle(handle, this);
+    }
+  }
+  handles_.clear();
+  Release();
 }
 
 void XObject::SetNativeType() {
@@ -176,7 +235,7 @@ object_ref<XObject> XObject::Restore(KernelState* kernel_state, Type type,
     case Type::File:
       return XFile::Restore(kernel_state, stream);
     case Type::IOCompletion:
-      break;
+      return XIOCompletion::Restore(kernel_state, stream);
     case Type::Module:
       return XModule::Restore(kernel_state, stream);
     case Type::Mutant:
@@ -194,12 +253,14 @@ object_ref<XObject> XObject::Restore(KernelState* kernel_state, Type type,
     case Type::Thread:
       return XThread::Restore(kernel_state, stream);
     case Type::Timer:
-      break;
+      return XTimer::Restore(kernel_state, stream);
+    case Type::Device:
     case Type::Undefined:
       break;
   }
 
-  assert_always("No restore handler exists for this object!");
+  XELOGE("No restore handler exists for object type {}",
+         static_cast<uint32_t>(type));
   return nullptr;
 }
 

@@ -67,7 +67,7 @@ bool XMutant::Save(ByteStream* stream) {
   stream->Write<uint32_t>(owning_thread_handle);
   XELOGD("XMutant {:08X} (owner: {:08X})", handle(), owning_thread_handle);
 
-  return true;
+  return !stream->has_error();
 }
 
 object_ref<XMutant> XMutant::Restore(KernelState* kernel_state,
@@ -80,15 +80,31 @@ object_ref<XMutant> XMutant::Restore(KernelState* kernel_state,
     return nullptr;
   }
 
-  mutant->Initialize(false);
-
   auto owning_thread_handle = stream->Read<uint32_t>();
+  if (stream->has_error()) {
+    mutant->AbortRestore();
+    return nullptr;
+  }
+
+  mutant->Initialize(false);
+  if (!mutant->mutant_) {
+    mutant->AbortRestore();
+    return nullptr;
+  }
+
   if (owning_thread_handle) {
-    mutant->owning_thread_ = kernel_state->object_table()
-                                 ->LookupObject<XThread>(owning_thread_handle)
-                                 .get();
-    mutant->owning_thread_.load()->AcquireMutantOnStartup(
-        retain_object(mutant));
+    auto owner =
+        kernel_state->object_table()->LookupObject<XThread>(
+            owning_thread_handle);
+    if (owner) {
+      mutant->owning_thread_ = owner.get();
+      owner->AcquireMutantOnStartup(retain_object(mutant));
+    } else {
+      XELOGW(
+          "XMutant {:08X}: owning thread {:08X} was not restored, leaving "
+          "mutant unowned",
+          mutant->handle(), owning_thread_handle);
+    }
   }
 
   return object_ref<XMutant>(mutant);

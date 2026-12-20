@@ -27,6 +27,10 @@ class SharedMemory {
   // Call in the implementation-specific ClearCache.
   virtual void ClearCache();
   virtual void SetSystemPageBlocksValidWithGpuDataWritten();
+  // Drops all validity of the host copy of shared memory, including pages
+  // written by the GPU, so they will be uploaded again from guest memory.
+  // Used when restoring a save state replaces guest memory contents.
+  void InvalidateAll();
 
   typedef void (*GlobalWatchCallback)(
       const global_unique_lock_type& global_lock, void* context,

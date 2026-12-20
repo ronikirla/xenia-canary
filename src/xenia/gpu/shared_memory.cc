@@ -135,6 +135,15 @@ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
   }
 }
 
+void SharedMemory::InvalidateAll() {
+  auto global_lock = global_critical_region_.Acquire();
+
+  for (unsigned i = 0; i < num_system_page_flags_; ++i) {
+    system_page_flags_valid_[i] = 0;
+    system_page_flags_valid_and_gpu_written_[i] = 0;
+  }
+}
+
 SharedMemory::GlobalWatchHandle SharedMemory::RegisterGlobalWatch(
     GlobalWatchCallback callback, void* callback_context) {
   GlobalWatch* watch = new GlobalWatch;

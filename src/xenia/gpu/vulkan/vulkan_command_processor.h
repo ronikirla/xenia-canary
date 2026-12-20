@@ -153,6 +153,15 @@ class VulkanCommandProcessor final : public CommandProcessor {
 
   void RestoreEdramSnapshot(const void* snapshot, size_t size_bytes) override;
 
+  bool Save(ByteStream* stream) override;
+  bool Restore(ByteStream* stream) override;
+
+  bool SupportsSaveState() const override { return true; }
+  SaveStateBackend GetSaveStateBackend() const override;
+  uint32_t GetSaveStateEdramTileCount() const override;
+  uint32_t GetSaveStateDrawResolutionScaleX() const override;
+  uint32_t GetSaveStateDrawResolutionScaleY() const override;
+
   void PollCompletedSubmission() override;
 
   ui::vulkan::VulkanDevice* GetVulkanDevice() const {
@@ -458,6 +467,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
   void SplitPendingBarrier();
 
   void DestroyScratchBuffer();
+
+  // Clears all host-side GPU caches and transient resources derived from
+  // guest memory/EDRAM. Must be called when no work is in flight.
+  void ClearHostCachesNow();
 
   // Query segments backend for both ZPD occlusion query reports and
   // VIZ visibility surveys & conditional rendering.

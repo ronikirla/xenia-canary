@@ -348,12 +348,22 @@ void CommandProcessor::RestoreGammaRamp(
 }
 
 void CommandProcessor::CallInThread(std::function<void()> fn) {
-  if (pending_fns_.empty() &&
-      kernel::XThread::IsInThread(worker_thread_.get())) {
-    fn();
-  } else {
-    pending_fns_.push(std::move(fn));
+  if (kernel::XThread::IsInThread(worker_thread_.get())) {
+    bool run_direct = false;
+    {
+      std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+      run_direct = pending_fns_.empty();
+      if (!run_direct) {
+        pending_fns_.push(std::move(fn));
+      }
+    }
+    if (run_direct) {
+      fn();
+    }
+    return;
   }
+  std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+  pending_fns_.push(std::move(fn));
 }
 
 void CommandProcessor::ClearCaches() {}
@@ -376,9 +386,16 @@ void CommandProcessor::WorkerThreadMain() {
   }
 
   while (worker_running_) {
-    while (!pending_fns_.empty()) {
-      auto fn = std::move(pending_fns_.front());
-      pending_fns_.pop();
+    for (;;) {
+      std::function<void()> fn;
+      {
+        std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+        if (pending_fns_.empty()) {
+          break;
+        }
+        fn = std::move(pending_fns_.front());
+        pending_fns_.pop();
+      }
       fn();
     }
 
@@ -406,11 +423,11 @@ void CommandProcessor::WorkerThreadMain() {
         }
         loop_count++;
         write_ptr_index = write_ptr_index_.load();
-      } while (worker_running_ && pending_fns_.empty() &&
+      } while (worker_running_ && !HasPendingFunctions() &&
                (write_ptr_index == 0xBAADF00D ||
                 read_ptr_index_ == write_ptr_index));
       ReturnFromWait();
-      if (!worker_running_ || !pending_fns_.empty()) {
+      if (!worker_running_ || HasPendingFunctions()) {
         continue;
       }
     }
@@ -437,31 +454,38 @@ void CommandProcessor::WorkerThreadMain() {
 }
 
 void CommandProcessor::Pause() {
-  if (paused_) {
+  if (paused_.exchange(true)) {
     return;
   }
-  paused_ = true;
+  if (!worker_running_ || !worker_thread_ ||
+      kernel::XThread::IsInThread(worker_thread_.get())) {
+    return;
+  }
 
+  // The worker parks inside a pending function after finishing the current
+  // primary buffer, so no commands run while the emulator is paused.
   threading::Fence fence;
-  CallInThread([&fence]() {
+  CallInThread([this, &fence]() {
     fence.Signal();
-    threading::Thread::GetCurrentThread()->Suspend();
+    std::unique_lock<std::mutex> lock(pause_mutex_);
+    pause_cv_.wait(lock, [this]() { return !paused_.load(); });
   });
-
   fence.Wait();
 }
 
 void CommandProcessor::Resume() {
-  if (!paused_) {
+  if (!paused_.load()) {
     return;
   }
-  paused_ = false;
-
-  worker_thread_->thread()->Resume();
+  {
+    std::lock_guard<std::mutex> lock(pause_mutex_);
+    paused_.store(false);
+  }
+  pause_cv_.notify_all();
 }
 
 bool CommandProcessor::Save(ByteStream* stream) {
-  assert_true(paused_);
+  assert_true(is_paused());
 
   stream->Write<uint32_t>(primary_buffer_ptr_);
   stream->Write<uint32_t>(primary_buffer_size_);
@@ -470,11 +494,43 @@ bool CommandProcessor::Save(ByteStream* stream) {
   stream->Write<uint32_t>(read_ptr_writeback_ptr_);
   stream->Write<uint32_t>(write_ptr_index_.load());
 
-  return true;
+  stream->Write<uint32_t>(counter_);
+  stream->Write<uint64_t>(bin_select_);
+  stream->Write<uint64_t>(bin_mask_);
+  stream->Write<uint32_t>(static_cast<uint32_t>(me_bin_.size()));
+  if (!me_bin_.empty()) {
+    stream->Write(me_bin_.data(), me_bin_.size() * sizeof(uint32_t));
+  }
+
+  stream->Write(gamma_ramp_256_entry_table_,
+                sizeof(gamma_ramp_256_entry_table_));
+  stream->Write(gamma_ramp_pwl_rgb_, sizeof(gamma_ramp_pwl_rgb_));
+  stream->Write<uint32_t>(gamma_ramp_rw_component_);
+
+  // Full Xenos register file (guest-visible GPU state).
+  stream->Write(register_file_->values, sizeof(register_file_->values));
+
+  // Active shaders (loaded independently of the register file by IM_LOAD).
+  auto write_active_shader = [stream](const Shader* shader) {
+    stream->Write<uint8_t>(shader ? 1 : 0);
+    if (!shader) {
+      return;
+    }
+    stream->Write<uint32_t>(static_cast<uint32_t>(shader->type()));
+    const auto& ucode = shader->ucode_data();
+    stream->Write<uint32_t>(static_cast<uint32_t>(ucode.size()));
+    if (!ucode.empty()) {
+      stream->Write(ucode.data(), ucode.size() * sizeof(uint32_t));
+    }
+  };
+  write_active_shader(active_vertex_shader_);
+  write_active_shader(active_pixel_shader_);
+
+  return !stream->has_error();
 }
 
 bool CommandProcessor::Restore(ByteStream* stream) {
-  assert_true(paused_);
+  assert_true(is_paused());
 
   primary_buffer_ptr_ = stream->Read<uint32_t>();
   primary_buffer_size_ = stream->Read<uint32_t>();
@@ -483,7 +539,92 @@ bool CommandProcessor::Restore(ByteStream* stream) {
   read_ptr_writeback_ptr_ = stream->Read<uint32_t>();
   write_ptr_index_.store(stream->Read<uint32_t>());
 
-  return true;
+  counter_ = stream->Read<uint32_t>();
+  bin_select_ = stream->Read<uint64_t>();
+  bin_mask_ = stream->Read<uint64_t>();
+  uint32_t me_bin_count = stream->Read<uint32_t>();
+  if (stream->has_error() || me_bin_count > 0x10000) {
+    return false;
+  }
+  me_bin_.resize(me_bin_count);
+  if (me_bin_count) {
+    stream->Read(me_bin_.data(), me_bin_count * sizeof(uint32_t));
+  }
+
+  reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table[256] = {};
+  reg::DC_LUT_PWL_DATA gamma_ramp_pwl_rgb[128][3] = {};
+  stream->Read(gamma_ramp_256_entry_table,
+               sizeof(gamma_ramp_256_entry_table));
+  stream->Read(gamma_ramp_pwl_rgb, sizeof(gamma_ramp_pwl_rgb));
+  uint32_t gamma_ramp_rw_component = stream->Read<uint32_t>();
+
+  std::vector<uint32_t> registers(RegisterFile::kRegisterCount);
+  stream->Read(registers.data(), registers.size() * sizeof(uint32_t));
+  if (stream->has_error() || gamma_ramp_rw_component > 2) {
+    return false;
+  }
+
+  std::memcpy(gamma_ramp_256_entry_table_, gamma_ramp_256_entry_table,
+              sizeof(gamma_ramp_256_entry_table_));
+  std::memcpy(gamma_ramp_pwl_rgb_, gamma_ramp_pwl_rgb,
+              sizeof(gamma_ramp_pwl_rgb_));
+  gamma_ramp_rw_component_ = gamma_ramp_rw_component;
+  OnGammaRamp256EntryTableValueWritten();
+  OnGammaRampPWLValueWritten();
+
+  // Restore registers directly instead of replaying register write callbacks
+  // (which would trigger side effects such as scratch memory writeback).
+  RestoreRegisters(0, registers.data(), RegisterFile::kRegisterCount, false);
+
+  // Transient GPU query, readback and watch state from before the restore must
+  // not leak into the restored title.
+  ResetVIZState();
+  ResetZPDState();
+  ClearReadback();
+  ShutdownResolveReadWatch();
+  active_vertex_shader_ = nullptr;
+  active_pixel_shader_ = nullptr;
+
+  auto read_active_shader = [this, stream](Shader** out_shader) -> bool {
+    *out_shader = nullptr;
+    bool present = stream->Read<uint8_t>() != 0;
+    if (stream->has_error() || !present) {
+      return !stream->has_error();
+    }
+    uint32_t shader_type = stream->Read<uint32_t>();
+    uint32_t dword_count = stream->Read<uint32_t>();
+    if (stream->has_error() || dword_count > 0x100000 ||
+        shader_type > static_cast<uint32_t>(xenos::ShaderType::kPixel)) {
+      return false;
+    }
+    std::vector<uint32_t> ucode(dword_count);
+    if (dword_count) {
+      stream->Read(ucode.data(), dword_count * sizeof(uint32_t));
+    }
+    if (stream->has_error()) {
+      return false;
+    }
+    // The pipeline cache hashes the microcode as stored in guest memory (big
+    // endian); ucode_data() stores it in host native byte order.
+    for (uint32_t& dword : ucode) {
+      dword = xe::byte_swap(dword);
+    }
+    Shader* shader = LoadShader(static_cast<xenos::ShaderType>(shader_type), 0,
+                                ucode.data(), dword_count);
+    if (!shader) {
+      return false;
+    }
+    *out_shader = shader;
+    return true;
+  };
+  if (!read_active_shader(&active_vertex_shader_)) {
+    return false;
+  }
+  if (!read_active_shader(&active_pixel_shader_)) {
+    return false;
+  }
+
+  return !stream->has_error();
 }
 
 bool CommandProcessor::SetupContext() {

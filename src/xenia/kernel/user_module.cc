@@ -412,33 +412,117 @@ bool UserModule::Save(ByteStream* stream) {
     return false;
   }
 
-  // A lot of the information stored on this class can be reconstructed at
-  // runtime.
+  // Host-side module state that isn't reconstructed identically by reloading
+  // the module from disk, or that must match the restored guest memory.
+  stream->Write<uint32_t>(static_cast<uint32_t>(module_format_));
+  stream->Write<uint32_t>(entry_point_);
+  stream->Write<uint32_t>(stack_size_);
+  stream->Write<uint32_t>(workspace_size_);
+  stream->Write<uint8_t>(is_dll_module_ ? 1 : 0);
+  stream->Write<uint8_t>(is_attached_ ? 1 : 0);
+  stream->Write<uint8_t>(has_guest_load_reference_ ? 1 : 0);
+  stream->Write<uint32_t>(guest_xex_header_);
+  stream->Write<uint8_t>(hash_.has_value() ? 1 : 0);
+  if (hash_) {
+    stream->Write<uint64_t>(*hash_);
+  }
+  stream->Write<uint32_t>(mod_checksum_);
+  stream->Write<uint32_t>(time_date_stamp_);
 
-  return true;
+  return !stream->has_error();
 }
 
 object_ref<UserModule> UserModule::Restore(KernelState* kernel_state,
-                                           ByteStream* stream,
-                                           const std::string_view path) {
-  auto module = new UserModule(kernel_state);
+                                           ByteStream* stream) {
+  auto module = new UserModule(nullptr);
+  module->kernel_state_ = kernel_state;
 
-  // XModule::Save took care of this earlier...
-  // TODO: Find a nicer way to represent that here.
   if (!module->RestoreObject(stream)) {
+    delete module;
     return nullptr;
   }
 
+  // XModule::Save writes the signature, path and loader data after the base
+  // XObject fields once.
+  if (stream->Read<uint32_t>() != kModuleSaveSignature) {
+    module->AbortRestore();
+    return nullptr;
+  }
+  auto path = stream->Read<std::string>();
+  auto hmodule_ptr = stream->Read<uint32_t>();
+
+  auto module_format = stream->Read<uint32_t>();
+  auto entry_point = stream->Read<uint32_t>();
+  auto stack_size = stream->Read<uint32_t>();
+  auto workspace_size = stream->Read<uint32_t>();
+  bool is_dll_module = stream->Read<uint8_t>() != 0;
+  bool is_attached = stream->Read<uint8_t>() != 0;
+  bool has_guest_load_reference = stream->Read<uint8_t>() != 0;
+  auto guest_xex_header = stream->Read<uint32_t>();
+  bool has_hash = stream->Read<uint8_t>() != 0;
+  std::optional<uint64_t> hash;
+  if (has_hash) {
+    hash = stream->Read<uint64_t>();
+  }
+  auto mod_checksum = stream->Read<uint32_t>();
+  auto time_date_stamp = stream->Read<uint32_t>();
+  if (stream->has_error() || path.empty() || !hmodule_ptr ||
+      (module_format != kModuleFormatXex &&
+       module_format != kModuleFormatElf)) {
+    module->AbortRestore();
+    return nullptr;
+  }
+
+  // Reconstruct the host-side processor module (headers, imports, executable
+  // range) from the mounted storage. The saved memory will replace the guest
+  // memory contents and loader data right after restoring the kernel state.
+  module->hmodule_ptr_ = hmodule_ptr;
   auto result = module->LoadFromFile(path);
   if (XFAILED(result)) {
     XELOGD("UserModule::Restore LoadFromFile({}) FAILED - code {:08X}", path,
            result);
+    module->hmodule_ptr_ = 0;
+    module->AbortRestore();
     return nullptr;
   }
 
+  // Register before continuing the load so imports referring back to this or
+  // another already registered module resolve to the restored instances
+  // instead of loading a second copy from storage.
   if (!kernel_state->RegisterUserModule(retain_object(module))) {
-    // Already loaded?
-    assert_always();
+    XELOGW("UserModule::Restore: module {} already registered", module->path());
+    module->hmodule_ptr_ = 0;
+    module->AbortRestore();
+    return nullptr;
+  }
+  if (module->module_format_ == kModuleFormatXex) {
+    auto continue_result = module->LoadContinue();
+    if (XFAILED(continue_result)) {
+      XELOGE("UserModule::Restore LoadContinue({}) FAILED - code {:08X}", path,
+             continue_result);
+      kernel_state->UnregisterUserModule(module);
+      module->hmodule_ptr_ = 0;
+      module->AbortRestore();
+      return nullptr;
+    }
+  }
+
+  // Restore the cached metadata captured at save time.
+  module->module_format_ = static_cast<ModuleFormat>(module_format);
+  module->entry_point_ = entry_point;
+  module->stack_size_ = stack_size;
+  module->workspace_size_ = workspace_size;
+  module->is_dll_module_ = is_dll_module;
+  module->is_attached_ = is_attached;
+  module->guest_xex_header_ = guest_xex_header;
+  module->hash_ = hash;
+  module->mod_checksum_ = mod_checksum;
+  module->time_date_stamp_ = time_date_stamp;
+  module->has_guest_load_reference_ = has_guest_load_reference;
+  if (has_guest_load_reference) {
+    // Re-create the reference owned by the guest's XexLoadImage calls, which
+    // is released by XexUnloadImage or title termination.
+    module->Retain();
   }
 
   return object_ref<UserModule>(module);

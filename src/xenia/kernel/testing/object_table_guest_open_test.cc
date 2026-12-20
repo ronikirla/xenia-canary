@@ -396,7 +396,7 @@ TEST_CASE("Resaving a legacy table preserves unknown and new exact counts",
 
   ByteStream format_reader(bytes.data(), bytes.size());
   CHECK(format_reader.Read<uint32_t>() == UINT32_MAX);
-  CHECK(format_reader.Read<uint32_t>() == 2);
+  CHECK(format_reader.Read<uint32_t>() == 3);
 
   ObjectTable table;
   ByteStream reader(bytes.data(), bytes.size());

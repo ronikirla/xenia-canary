@@ -18,6 +18,7 @@
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/byte_stream.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
@@ -133,6 +134,61 @@ void VulkanCommandProcessor::InitializeShaderStorage(
 
 void VulkanCommandProcessor::RestoreEdramSnapshot(const void* snapshot,
                                                   size_t size_bytes) {}
+
+bool VulkanCommandProcessor::Save(ByteStream* stream) {
+  // Make sure pending GPU readbacks and resolves are reflected in guest memory
+  // before the kernel and memory state are serialized.
+  FlushReadbackIfPending();
+  return CommandProcessor::Save(stream);
+}
+
+bool VulkanCommandProcessor::Restore(ByteStream* stream) {
+  if (!CommandProcessor::Restore(stream)) {
+    return false;
+  }
+  if (!AwaitAllQueueOperationsCompletion()) {
+    XELOGE("VulkanCommandProcessor::Restore: failed to await GPU work");
+    return false;
+  }
+
+  // Base restore dropped the resolve watches; all submissions are complete
+  // now, so their temporary fences can be destroyed as well.
+  {
+    const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+    const VkDevice device = vulkan_device->device();
+    for (const std::pair<uint64_t, VkFence>& watch_fence :
+         resolve_watch_fences_) {
+      dfn.vkDestroyFence(device, watch_fence.second, nullptr);
+    }
+    resolve_watch_fences_.clear();
+    for (VkFence fence : resolve_watch_free_fences_) {
+      dfn.vkDestroyFence(device, fence, nullptr);
+    }
+    resolve_watch_free_fences_.clear();
+  }
+
+  ShutdownQueryResources();
+  ShutdownVIZQueryResources();
+  host_query_pool_.reset();
+  host_query_pool_ = std::make_unique<VulkanQueryPool>();
+
+  cache_clear_requested_ = true;
+  if (frame_open_) {
+    if (!EndSubmission(true)) {
+      XELOGE("VulkanCommandProcessor::Restore: failed to close the frame");
+      return false;
+    }
+  } else {
+    cache_clear_requested_ = false;
+    ClearHostCachesNow();
+  }
+  // Guest memory is replaced after this; never reuse cached host copies of
+  // shared memory pages from before the restore.
+  shared_memory_->InvalidateAll();
+  EnsureQueryResources();
+  return !stream->has_error();
+}
 
 std::string VulkanCommandProcessor::GetWindowTitleText() const {
   std::ostringstream title;
@@ -4455,6 +4511,27 @@ void VulkanCommandProcessor::AwaitVIZQueryResolve(
   PumpQueryResolves();
 }
 
+CommandProcessor::SaveStateBackend VulkanCommandProcessor::GetSaveStateBackend()
+    const {
+  return SaveStateBackend::kVulkan;
+}
+
+uint32_t VulkanCommandProcessor::GetSaveStateEdramTileCount() const {
+  return render_target_cache_ ? render_target_cache_->edram_tile_count() : 0;
+}
+
+uint32_t VulkanCommandProcessor::GetSaveStateDrawResolutionScaleX() const {
+  return render_target_cache_
+             ? render_target_cache_->draw_resolution_scale_x()
+             : 1;
+}
+
+uint32_t VulkanCommandProcessor::GetSaveStateDrawResolutionScaleY() const {
+  return render_target_cache_
+             ? render_target_cache_->draw_resolution_scale_y()
+             : 1;
+}
+
 void VulkanCommandProcessor::InitializeTrace() {
   CommandProcessor::InitializeTrace();
 
@@ -4972,38 +5049,45 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
 
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;
-
-      DestroyScratchBuffer();
-
-      for (SwapFramebuffer& swap_framebuffer : swap_framebuffers_) {
-        ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyFramebuffer, device,
-                                               swap_framebuffer.framebuffer);
-      }
-
-      assert_true(command_buffers_submitted_.empty());
-      for (const CommandBuffer& command_buffer : command_buffers_writable_) {
-        dfn.vkDestroyCommandPool(device, command_buffer.pool, nullptr);
-      }
-      command_buffers_writable_.clear();
-
-      ClearTransientDescriptorPools();
-
-      uniform_buffer_pool_->ClearCache();
-
-      texture_cache_->ClearCache();
-
-      render_target_cache_->ClearCache();
-
-      // Not clearing the pipeline layouts and the descriptor set layouts as
-      // they're referenced by pipelines, which are not destroyed.
-
-      primitive_processor_->ClearCache();
-
-      shared_memory_->ClearCache();
+      ClearHostCachesNow();
     }
   }
 
   return true;
+}
+
+void VulkanCommandProcessor::ClearHostCachesNow() {
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
+  DestroyScratchBuffer();
+
+  for (SwapFramebuffer& swap_framebuffer : swap_framebuffers_) {
+    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyFramebuffer, device,
+                                           swap_framebuffer.framebuffer);
+  }
+
+  assert_true(command_buffers_submitted_.empty());
+  for (const CommandBuffer& command_buffer : command_buffers_writable_) {
+    dfn.vkDestroyCommandPool(device, command_buffer.pool, nullptr);
+  }
+  command_buffers_writable_.clear();
+
+  ClearTransientDescriptorPools();
+
+  uniform_buffer_pool_->ClearCache();
+
+  texture_cache_->ClearCache();
+
+  render_target_cache_->ClearCache();
+
+  // Not clearing the pipeline layouts and the descriptor set layouts as
+  // they're referenced by pipelines, which are not destroyed.
+
+  primitive_processor_->ClearCache();
+
+  shared_memory_->ClearCache();
 }
 
 bool VulkanCommandProcessor::CanEndSubmissionImmediately() const {

@@ -14,6 +14,7 @@
 #include "xenia/vfs/virtual_file_system.h"
 
 #include "xenia/base/byte_stream.h"
+#include "xenia/base/logging.h"
 #include "xenia/kernel/kernel_state.h"
 
 namespace xe {
@@ -36,8 +37,12 @@ XFile::XFile() : XObject(kObjectType), completion_port_lock_() {
 
 XFile::~XFile() {
   // TODO(benvanik): signal that the file is closing?
-  async_event_->Set();
-  file_->Destroy();
+  if (async_event_) {
+    async_event_->Set();
+  }
+  if (file_) {
+    file_->Destroy();
+  }
 }
 
 uint64_t XFile::position() const {
@@ -448,19 +453,28 @@ bool XFile::Save(ByteStream* stream) {
   // XELOGD("XFile {:08X} ({})", handle(),
   //        file_->entry()->absolute_path().c_str());
 
-  if (!SaveObject(stream)) {
+  if (!file_ || !file_->entry() || !SaveObject(stream)) {
     return false;
   }
 
-  stream->Write(std::string_view(file_->entry()->absolute_path()));
-  stream->Write<uint64_t>(position_);
-  stream->Write(file_access());
+  std::string absolute_path(file_->entry()->absolute_path());
+  uint64_t position;
+  uint32_t access;
+  {
+    std::lock_guard<std::mutex> lock(file_lock_);
+    position = position_;
+    access = file_access();
+  }
+
+  stream->Write(std::string_view(absolute_path));
+  stream->Write<uint64_t>(position);
+  stream->Write<uint32_t>(access);
   stream->Write<bool>(
       (file_->entry()->attributes() & vfs::kFileAttributeDirectory) != 0);
   stream->Write<bool>(is_synchronous_);
   stream->Write<bool>(allow_buffering_);
 
-  return true;
+  return !stream->has_error();
 }
 
 object_ref<XFile> XFile::Restore(KernelState* kernel_state,
@@ -478,6 +492,10 @@ object_ref<XFile> XFile::Restore(KernelState* kernel_state,
   auto is_directory = stream->Read<bool>();
   auto is_synchronous = stream->Read<bool>();
   auto allow_buffering = stream->Read<bool>();
+  if (stream->has_error()) {
+    file->AbortRestore();
+    return nullptr;
+  }
 
   // XELOGD("XFile {:08X} ({})", file->handle(), abs_path);
 
@@ -486,9 +504,10 @@ object_ref<XFile> XFile::Restore(KernelState* kernel_state,
   auto res = kernel_state->file_system()->OpenFile(
       nullptr, abs_path, vfs::FileDisposition::kOpen, access, is_directory,
       false, &vfs_file, &action);
-  if (XFAILED(res)) {
-    // XELOGE("Failed to open XFile: error {:08X}", res);
-    return object_ref<XFile>(file);
+  if (XFAILED(res) || !vfs_file) {
+    XELOGE("Failed to reopen XFile {}: error {:08X}", abs_path, res);
+    file->AbortRestore();
+    return nullptr;
   }
 
   file->file_ = vfs_file;

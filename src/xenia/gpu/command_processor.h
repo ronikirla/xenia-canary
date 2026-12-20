@@ -11,6 +11,7 @@
 #define XENIA_GPU_COMMAND_PROCESSOR_H_
 
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -193,12 +194,32 @@ class CommandProcessor {
   void LogRegisterSets(uint32_t base_register_index, const uint32_t* values,
                        uint32_t n_values);
 
-  bool is_paused() const { return paused_; }
+  bool is_paused() const { return paused_.load(); }
   void Pause();
   void Resume();
 
-  bool Save(ByteStream* stream);
-  bool Restore(ByteStream* stream);
+  enum class SaveStateBackend : uint32_t {
+    kUnknown = 0,
+    kD3D12 = 1,
+    kVulkan = 2,
+    kNull = 3,
+  };
+
+  // Whether this backend can save and restore emulator state.
+  virtual bool SupportsSaveState() const { return false; }
+  // Backend and configuration fingerprint stored in save states so loading
+  // rejects incompatible files before touching the running title.
+  virtual SaveStateBackend GetSaveStateBackend() const {
+    return SaveStateBackend::kUnknown;
+  }
+  virtual uint32_t GetSaveStateEdramTileCount() const { return 0; }
+  virtual uint32_t GetSaveStateDrawResolutionScaleX() const { return 1; }
+  virtual uint32_t GetSaveStateDrawResolutionScaleY() const { return 1; }
+  // Whether a full EDRAM snapshot is stored in save states by this backend.
+  virtual bool SupportsSaveStateEdramSnapshot() const { return false; }
+
+  virtual bool Save(ByteStream* stream);
+  virtual bool Restore(ByteStream* stream);
 
  protected:
   struct IndexBufferInfo {
@@ -723,6 +744,11 @@ class CommandProcessor {
   kernel::object_ref<kernel::XHostThread> worker_thread_;
 
   std::queue<std::function<void()>> pending_fns_;
+  std::mutex pending_fns_mutex_;
+  bool HasPendingFunctions() {
+    std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+    return !pending_fns_.empty();
+  }
 
   // MicroEngine binary from PM4_ME_INIT
   std::vector<uint32_t> me_bin_;
@@ -745,7 +771,9 @@ class CommandProcessor {
   Shader* active_vertex_shader_ = nullptr;
   Shader* active_pixel_shader_ = nullptr;
 
-  bool paused_ = false;
+  std::atomic<bool> paused_{false};
+  std::mutex pause_mutex_;
+  std::condition_variable pause_cv_;
 
   // By default (such as for tools), post-processing is disabled.
   // "Desired" is for the external thread managing the post-processing effect.
