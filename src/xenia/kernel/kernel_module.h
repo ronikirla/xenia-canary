@@ -35,6 +35,12 @@ class KernelModule : public XModule {
   uint32_t GetProcAddressByOrdinal(uint16_t ordinal) override;
   uint32_t GetProcAddressByName(const std::string_view name) override;
 
+  // Guest trampoline assignments are host-side state that guest code refers
+  // to through pointers returned by XexGetProcedureAddress, so they have to
+  // survive a process restart for saved states to remain usable.
+  bool SaveTrampolineState(ByteStream* stream) const;
+  bool RestoreTrampolineState(ByteStream* stream);
+
  protected:
   Emulator* emulator_;
   Memory* memory_;
@@ -56,6 +62,9 @@ class KernelModule : public XModule {
   uint32_t GenerateTrampoline(std::string name,
                               cpu::GuestFunction::ExternHandler handler,
                               cpu::Export* export_data = nullptr);
+  bool DeclareTrampolineAt(uint32_t guest_addr, std::string name,
+                           cpu::GuestFunction::ExternHandler handler,
+                           cpu::Export* export_data);
 };
 
 }  // namespace kernel

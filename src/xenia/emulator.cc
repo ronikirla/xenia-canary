@@ -1466,7 +1466,7 @@ bool Emulator::SaveToFile(const std::filesystem::path& path,
   auto stream = FileByteStream::CreateForWrite(path);
   if (!stream) {
     return fail(fmt::format("Could not open save state file for writing: {}",
-                            xe::path_to_utf8(path)));
+                            xe::path_to_utf8(path.filename())));
   }
 
   Pause();
@@ -1579,7 +1579,7 @@ bool Emulator::RestoreFromFile(const std::filesystem::path& path,
   auto stream = FileByteStream::OpenForRead(path);
   if (!stream) {
     return set_error(fmt::format("Could not open save state file: {}",
-                                 xe::path_to_utf8(path)));
+                                 xe::path_to_utf8(path.filename())));
   }
 
   SaveStateHeader header;

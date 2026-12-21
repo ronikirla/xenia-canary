@@ -1621,6 +1621,18 @@ bool KernelState::Save(ByteStream* stream) {
   stream->Write<uint32_t>(quantum_timer_counter_);
   stream->Write<uint32_t>(ke_timestamp_bundle_ptr_);
 
+  // Save the kernel modules' trampoline assignments. Guest code may hold
+  // pointers returned by XexGetProcedureAddress, which are host-side state.
+  stream->Write<uint32_t>(static_cast<uint32_t>(kernel_modules_.size()));
+  for (const auto& kernel_module : kernel_modules_) {
+    stream->Write(kernel_module->path());
+    if (!kernel_module->SaveTrampolineState(stream)) {
+      XELOGE("Failed to save trampoline state for kernel module {}",
+             kernel_module->path());
+      return false;
+    }
+  }
+
   // Save the object table
   if (!object_table_.Save(stream)) {
     return false;
@@ -1811,6 +1823,33 @@ bool KernelState::Restore(ByteStream* stream) {
   auto ke_timestamp_bundle_ptr = stream->Read<uint32_t>();
   if (stream->has_error()) {
     return false;
+  }
+
+  // Restore the kernel modules' trampoline assignments.
+  uint32_t kernel_module_count = stream->Read<uint32_t>();
+  if (stream->has_error() || kernel_module_count > 64) {
+    return false;
+  }
+  for (uint32_t i = 0; i < kernel_module_count; ++i) {
+    auto kernel_module_path = stream->Read<std::string>();
+    if (stream->has_error()) {
+      return false;
+    }
+    KernelModule* kernel_module = nullptr;
+    for (const auto& candidate : kernel_modules_) {
+      if (candidate->path() == kernel_module_path) {
+        kernel_module = candidate.get();
+        break;
+      }
+    }
+    if (!kernel_module) {
+      XELOGE("Could not find kernel module {} for save state restore",
+             kernel_module_path);
+      return false;
+    }
+    if (!kernel_module->RestoreTrampolineState(stream)) {
+      return false;
+    }
   }
 
   // Restore the object table.

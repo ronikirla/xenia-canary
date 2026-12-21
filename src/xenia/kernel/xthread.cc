@@ -1194,7 +1194,15 @@ void XThread::DetachGuestAllocations() {
 }
 
 void XThread::FixupRestoredPCRAfterMemoryRestore() {
-  if (!guest_thread_ || !kernel_state_ || !pcr_address_ || !thread_state_) {
+  if (!kernel_state_ || !pcr_address_ || !thread_state_) {
+    return;
+  }
+  // Also applies to host threads: their PCRs are part of the restored memory
+  // image, while their ThreadState contexts belong to this process.
+  if (memory()->QueryRangeAccess(
+          pcr_address_,
+          offsetof(X_KPCR, host_stash) + sizeof(uint64_t)) !=
+      memory::PageAccess::kReadWrite) {
     return;
   }
   X_KPCR* pcr = memory()->TranslateVirtual<X_KPCR*>(pcr_address_);

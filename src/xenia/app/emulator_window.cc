@@ -161,20 +161,26 @@ DEFINE_bool(disable_doubleclick_fullscreen, false,
             "General");
 
 DEFINE_int32(save_state_slot, 1,
-             "Save state slot used by the Save State and Load State hotkeys.",
-             "General");
-DEFINE_int32(save_state_slot_count, 5,
-             "Number of save state slots available in the State menu.",
+             "Quick save state slot used by the Save State and Load State "
+             "hotkeys (1-99).",
              "General");
 DEFINE_string(
     save_state_save_hotkey, "F7",
-    "Keyboard hotkey to save a state to the current slot (for example F7 or "
+    "Keyboard hotkey to save a state to the quick slot (for example F7 or "
     "Ctrl+F7).",
     "General");
 DEFINE_string(
     save_state_load_hotkey, "F8",
-    "Keyboard hotkey to load a state from the current slot (for example F8 or "
+    "Keyboard hotkey to load a state from the quick slot (for example F8 or "
     "Ctrl+F8).",
+    "General");
+DEFINE_string(
+    save_state_prev_slot_hotkey, "PageUp",
+    "Keyboard hotkey to select the previous quick save state slot.",
+    "General");
+DEFINE_string(
+    save_state_next_slot_hotkey, "PageDown",
+    "Keyboard hotkey to select the next quick save state slot.",
     "General");
 
 namespace xe {
@@ -190,8 +196,18 @@ using namespace xe::gpu;
 
 constexpr std::string_view kRecentlyPlayedTitlesFilename = "recent.toml";
 constexpr std::string_view kBaseTitle = "Xenia-canary";
+constexpr int32_t kMaxSaveStateSlot = 99;
+constexpr int32_t kSaveStateMenuSlotCount = 9;
 
 namespace {
+
+int32_t WrapSaveStateSlot(int32_t slot) {
+  int32_t wrapped = (slot - 1) % kMaxSaveStateSlot;
+  if (wrapped < 0) {
+    wrapped += kMaxSaveStateSlot;
+  }
+  return wrapped + 1;
+}
 
 std::string ToUpperAscii(std::string value) {
   std::transform(value.begin(), value.end(), value.begin(),
@@ -986,6 +1002,14 @@ bool EmulatorWindow::Initialize() {
     state_menu->AddChild(MenuItem::Create(
         MenuItem::Type::kString, "&Load State", cvars::save_state_load_hotkey,
         std::bind(&EmulatorWindow::LoadStateFromCurrentSlot, this)));
+    state_menu->AddChild(MenuItem::Create(
+        MenuItem::Type::kString, "Previous Quick Slot",
+        cvars::save_state_prev_slot_hotkey,
+        std::bind(&EmulatorWindow::SelectPreviousSaveStateSlot, this)));
+    state_menu->AddChild(MenuItem::Create(
+        MenuItem::Type::kString, "Next Quick Slot",
+        cvars::save_state_next_slot_hotkey,
+        std::bind(&EmulatorWindow::SelectNextSaveStateSlot, this)));
     state_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
     state_menu->AddChild(MenuItem::Create(
         MenuItem::Type::kString, "Save to &File...",
@@ -994,13 +1018,11 @@ bool EmulatorWindow::Initialize() {
         MenuItem::Type::kString, "Load from F&ile...",
         std::bind(&EmulatorWindow::LoadStateFromFile, this)));
     state_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
-    const int32_t slot_count =
-        std::clamp(cvars::save_state_slot_count, 1, 100);
     auto save_slot_menu =
         MenuItem::Create(MenuItem::Type::kPopup, "&Save Slot");
     auto load_slot_menu =
         MenuItem::Create(MenuItem::Type::kPopup, "&Load Slot");
-    for (int32_t slot = 1; slot <= slot_count; ++slot) {
+    for (int32_t slot = 1; slot <= kSaveStateMenuSlotCount; ++slot) {
       save_slot_menu->AddChild(MenuItem::Create(
           MenuItem::Type::kString, fmt::format("Slot {}", slot),
           [this, slot]() { SaveStateToSlot(slot); }));
@@ -1284,6 +1306,16 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
   }
   if (MatchesSaveStateHotkey(cvars::save_state_load_hotkey, e)) {
     LoadStateFromCurrentSlot();
+    e.set_handled(true);
+    return;
+  }
+  if (MatchesSaveStateHotkey(cvars::save_state_prev_slot_hotkey, e)) {
+    SelectPreviousSaveStateSlot();
+    e.set_handled(true);
+    return;
+  }
+  if (MatchesSaveStateHotkey(cvars::save_state_next_slot_hotkey, e)) {
+    SelectNextSaveStateSlot();
     e.set_handled(true);
     return;
   }
@@ -1901,21 +1933,40 @@ std::filesystem::path EmulatorWindow::GetSaveStateSlotPath(
          fmt::format("slot{}.sav", slot);
 }
 
+int32_t EmulatorWindow::GetQuickSaveStateSlot() const {
+  return WrapSaveStateSlot(cvars::save_state_slot);
+}
+
+void EmulatorWindow::SetQuickSaveStateSlot(int32_t slot) {
+  slot = WrapSaveStateSlot(slot);
+  OVERRIDE_int32(save_state_slot, slot);
+  XELOGI("Quick save state slot: {}", slot);
+  ShowSaveStateNotification(true, "Save State Slot",
+                            fmt::format("Slot {}", slot));
+}
+
+void EmulatorWindow::SelectPreviousSaveStateSlot() {
+  SetQuickSaveStateSlot(GetQuickSaveStateSlot() - 1);
+}
+
+void EmulatorWindow::SelectNextSaveStateSlot() {
+  SetQuickSaveStateSlot(GetQuickSaveStateSlot() + 1);
+}
+
 void EmulatorWindow::SaveStateToCurrentSlot() {
-  SaveStateToSlot(cvars::save_state_slot);
+  SaveStateToSlot(GetQuickSaveStateSlot());
 }
 
 void EmulatorWindow::LoadStateFromCurrentSlot() {
-  LoadStateFromSlot(cvars::save_state_slot);
+  LoadStateFromSlot(GetQuickSaveStateSlot());
 }
 
 void EmulatorWindow::SaveStateToSlot(int32_t slot) {
-  const int32_t max_slot = std::max(1, cvars::save_state_slot_count);
-  if (slot < 1 || slot > max_slot) {
+  if (slot < 1 || slot > kMaxSaveStateSlot) {
     ShowSaveStateNotification(
         false, "Save State Failed",
         fmt::format("Save state slot {} is out of range (valid slots: 1-{}).",
-                    slot, max_slot));
+                    slot, kMaxSaveStateSlot));
     return;
   }
   std::string reason;
@@ -1929,16 +1980,15 @@ void EmulatorWindow::SaveStateToSlot(int32_t slot) {
                               "No title is running.");
     return;
   }
-  RunSaveStateOperation(path, true);
+  RunSaveStateOperation(path, true, fmt::format("slot {}", slot));
 }
 
 void EmulatorWindow::LoadStateFromSlot(int32_t slot) {
-  const int32_t max_slot = std::max(1, cvars::save_state_slot_count);
-  if (slot < 1 || slot > max_slot) {
+  if (slot < 1 || slot > kMaxSaveStateSlot) {
     ShowSaveStateNotification(
         false, "Load State Failed",
         fmt::format("Save state slot {} is out of range (valid slots: 1-{}).",
-                    slot, max_slot));
+                    slot, kMaxSaveStateSlot));
     return;
   }
   std::string reason;
@@ -1959,7 +2009,7 @@ void EmulatorWindow::LoadStateFromSlot(int32_t slot) {
         fmt::format("No save state is stored in slot {}.", slot));
     return;
   }
-  RunSaveStateOperation(path, false);
+  RunSaveStateOperation(path, false, fmt::format("slot {}", slot));
 }
 
 void EmulatorWindow::SaveStateToFile() {
@@ -1981,7 +2031,9 @@ void EmulatorWindow::SaveStateToFile() {
       file_picker->selected_files().empty()) {
     return;
   }
-  RunSaveStateOperation(file_picker->selected_files()[0], true);
+  const auto& selected_file = file_picker->selected_files()[0];
+  RunSaveStateOperation(selected_file, true,
+                        xe::path_to_utf8(selected_file.filename()));
 }
 
 void EmulatorWindow::LoadStateFromFile() {
@@ -2000,7 +2052,9 @@ void EmulatorWindow::LoadStateFromFile() {
       file_picker->selected_files().empty()) {
     return;
   }
-  RunSaveStateOperation(file_picker->selected_files()[0], false);
+  const auto& selected_file = file_picker->selected_files()[0];
+  RunSaveStateOperation(selected_file, false,
+                        xe::path_to_utf8(selected_file.filename()));
 }
 
 void EmulatorWindow::ShowSaveStateNotification(bool success,
@@ -2020,7 +2074,8 @@ void EmulatorWindow::ShowSaveStateNotification(bool success,
 }
 
 void EmulatorWindow::RunSaveStateOperation(const std::filesystem::path& path,
-                                           bool save) {
+                                           bool save,
+                                           const std::string& display_name) {
   if (save_state_operation_in_progress_.exchange(true)) {
     ShowSaveStateNotification(
         false, save ? "Save State Failed" : "Load State Failed",
@@ -2032,18 +2087,21 @@ void EmulatorWindow::RunSaveStateOperation(const std::filesystem::path& path,
   }
   auto alive = save_state_window_alive_;
   Emulator* emulator = emulator_;
+  std::string location = display_name;
+  if (location.empty()) {
+    location = xe::path_to_utf8(path.filename());
+  }
   save_state_operation_thread_ = std::thread([this, alive, emulator, path,
-                                              save]() {
+                                              save, location]() {
     std::string error;
     bool ok = save ? emulator->SaveToFile(path, &error)
                    : emulator->RestoreFromFile(path, &error);
-    const std::string path_string = xe::path_to_utf8(path);
     std::string title;
     std::string message;
     if (ok) {
       title = save ? "Save State Saved" : "Save State Loaded";
-      message = save ? fmt::format("Saved state to {}", path_string)
-                     : fmt::format("Loaded state from {}", path_string);
+      message = save ? fmt::format("Saved state to {}", location)
+                     : fmt::format("Loaded state from {}", location);
     } else {
       title = save ? "Save State Failed" : "Load State Failed";
       message = error.empty() ? "Unknown error." : error;

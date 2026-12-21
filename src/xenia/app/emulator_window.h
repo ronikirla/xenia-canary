@@ -286,6 +286,10 @@ class EmulatorWindow {
   void ShowBuildCommit();
 
   // Save states.
+  int32_t GetQuickSaveStateSlot() const;
+  void SetQuickSaveStateSlot(int32_t slot);
+  void SelectPreviousSaveStateSlot();
+  void SelectNextSaveStateSlot();
   void SaveStateToCurrentSlot();
   void LoadStateFromCurrentSlot();
   void SaveStateToSlot(int32_t slot);
@@ -293,7 +297,8 @@ class EmulatorWindow {
   void SaveStateToFile();
   void LoadStateFromFile();
   std::filesystem::path GetSaveStateSlotPath(int32_t slot) const;
-  void RunSaveStateOperation(const std::filesystem::path& path, bool save);
+  void RunSaveStateOperation(const std::filesystem::path& path, bool save,
+                             const std::string& display_name);
   void ShowSaveStateNotification(bool success, const std::string& title,
                                  const std::string& message);
 
