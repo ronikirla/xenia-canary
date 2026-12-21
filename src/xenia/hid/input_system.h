@@ -49,6 +49,9 @@ class InputSystem {
 
   bool GetVibrationCvar();
   void ToggleVibration();
+  // Stops vibration on all controllers, for example when restoring a state
+  // whose saved input state has no active rumble.
+  void StopVibration();
 
   const std::bitset<XUserMaxUserCount> GetConnectedSlots() const {
     return connected_slots;

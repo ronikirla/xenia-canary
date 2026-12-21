@@ -191,6 +191,13 @@ void InputSystem::ToggleVibration() {
   }
 }
 
+void InputSystem::StopVibration() {
+  X_INPUT_VIBRATION vibration = X_INPUT_VIBRATION();
+  for (uint8_t user_index = 0; user_index < XUserMaxUserCount; user_index++) {
+    SetState(user_index, &vibration);
+  }
+}
+
 void InputSystem::AdjustDeadzoneLevels(const uint8_t slot,
                                        X_INPUT_GAMEPAD* gamepad) {
   if (slot > XUserMaxUserCount) {

@@ -1658,6 +1658,11 @@ bool Emulator::RestoreFromFile(const std::filesystem::path& path,
 
   restoring_ = true;
   Pause();
+  // The restored state's guest-side vibration may be inactive even if a motor
+  // was running; clear it so loading does not leave rumble stuck on.
+  if (input_system_) {
+    input_system_->StopVibration();
+  }
   kernel_state_->SuspendTimestampUpdates();
   // Hold references to the old guest threads until they are terminated, then
   // detach their guest allocations. A reference may outlive the restore (for
