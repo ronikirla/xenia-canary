@@ -29,6 +29,15 @@ namespace xe {
 
 class Clock {
  public:
+  // Guest clock reference captured in save states so restored guest code does
+  // not observe a time jump (which produces huge or negative frame deltas).
+  struct GuestClockState {
+    uint64_t tick_count = 0;
+    uint64_t system_time = 0;
+  };
+  static GuestClockState CaptureGuestClockState();
+  static void RestoreGuestClockState(const GuestClockState& state);
+
   // Host ticks-per-second. Generally QueryHostTickFrequency should be used.
   // Either from platform suplied time source or from hardware directly.
   static uint64_t host_tick_frequency_platform();

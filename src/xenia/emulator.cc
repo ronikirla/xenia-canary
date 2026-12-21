@@ -20,6 +20,7 @@
 #include "version.h"
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/assert.h"
+#include "xenia/base/byte_order.h"
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
@@ -44,6 +45,7 @@
 #include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/xtimer.h"
 #include "xenia/kernel/user_module.h"
+#include "xenia/kernel/xthread.h"
 #include "xenia/kernel/xam/achievement_manager.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xdbf/spa_info.h"
@@ -1320,6 +1322,8 @@ struct SaveStateHeader {
   uint32_t draw_resolution_scale_x = 1;
   uint32_t draw_resolution_scale_y = 1;
   uint8_t has_edram_snapshot = 0;
+  bool has_clock_state = false;
+  Clock::GuestClockState clock_state;
 };
 
 void WriteSaveStateHeader(ByteStream* stream, const SaveStateHeader& header) {
@@ -1334,6 +1338,10 @@ void WriteSaveStateHeader(ByteStream* stream, const SaveStateHeader& header) {
   stream->Write<uint32_t>(header.draw_resolution_scale_x);
   stream->Write<uint32_t>(header.draw_resolution_scale_y);
   stream->Write<uint8_t>(header.has_edram_snapshot);
+  if (header.format_version >= 3) {
+    stream->Write<uint64_t>(header.clock_state.tick_count);
+    stream->Write<uint64_t>(header.clock_state.system_time);
+  }
 }
 
 bool ReadSaveStateHeader(ByteStream* stream, SaveStateHeader* header) {
@@ -1350,6 +1358,11 @@ bool ReadSaveStateHeader(ByteStream* stream, SaveStateHeader* header) {
   header->draw_resolution_scale_x = stream->Read<uint32_t>();
   header->draw_resolution_scale_y = stream->Read<uint32_t>();
   header->has_edram_snapshot = stream->Read<uint8_t>();
+  if (header->format_version >= 3) {
+    header->clock_state.tick_count = stream->Read<uint64_t>();
+    header->clock_state.system_time = stream->Read<uint64_t>();
+    header->has_clock_state = true;
+  }
   return !stream->has_error();
 }
 
@@ -1510,6 +1523,8 @@ bool Emulator::SaveToFile(const std::filesystem::path& path,
     return fail(prepare_error);
   }
 
+  header.clock_state = Clock::CaptureGuestClockState();
+  header.has_clock_state = true;
   WriteSaveStateHeader(stream.get(), header);
 
   bool ok = true;
@@ -1586,15 +1601,17 @@ bool Emulator::RestoreFromFile(const std::filesystem::path& path,
   if (!ReadSaveStateHeader(stream.get(), &header)) {
     return set_error("Invalid or truncated save state file.");
   }
-  if (header.format_version != kEmulatorSaveFormatVersion) {
+  if (header.format_version < 2 ||
+      header.format_version > kEmulatorSaveFormatVersion) {
     return set_error(fmt::format(
         "Unsupported save state format version {} (expected {}).",
         header.format_version, kEmulatorSaveFormatVersion));
   }
   if (header.build_commit != XE_BUILD_COMMIT) {
-    return set_error(fmt::format(
-        "Save state was created by a different emulator build ({}).",
-        header.build_commit));
+    XELOGW(
+        "Restore save state: state was created by a different emulator "
+        "build ({}); attempting restore.",
+        header.build_commit);
   }
   if (!header.has_title_id || !title_id_.has_value() ||
       header.title_id != title_id_.value()) {
@@ -1751,6 +1768,29 @@ bool Emulator::RestoreFromFile(const std::filesystem::path& path,
   // still parked, before host workers can execute restored guest callbacks.
   for (auto& thread : threads) {
     thread->FixupRestoredPCRAfterMemoryRestore();
+  }
+  // Rebase the guest clock so the restored title continues from the saved
+  // time instead of seeing a jump from process startup / save load delay.
+  if (header.format_version >= 3 && header.has_clock_state) {
+    Clock::RestoreGuestClockState(header.clock_state);
+  } else {
+    // Older saves do not carry the absolute tick reference; reconstruct it
+    // from the restored KeTimeStampBundle (millisecond resolution).
+    uint32_t ts_bundle_ptr = kernel_state_->GetKeTimestampBundle();
+    if (ts_bundle_ptr) {
+      auto* bundle = kernel_state_->memory()
+                         ->TranslateVirtual<kernel::X_TIME_STAMP_BUNDLE*>(
+                             ts_bundle_ptr);
+      uint64_t system_time =
+          xe::load_and_swap<uint64_t>(&bundle->system_time);
+      uint32_t uptime_ms = xe::load_and_swap<uint32_t>(&bundle->tick_count);
+      if (system_time) {
+        Clock::GuestClockState clock_state;
+        clock_state.system_time = system_time;
+        clock_state.tick_count = uint64_t(uptime_ms) * 50000ull;
+        Clock::RestoreGuestClockState(clock_state);
+      }
+    }
   }
   // Timers can only be armed once the restored memory and objects are final.
   auto timers =

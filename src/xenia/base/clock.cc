@@ -181,6 +181,32 @@ uint64_t Clock::QueryGuestTickCount() {
   return guest_tick_count;
 }
 
+Clock::GuestClockState Clock::CaptureGuestClockState() {
+  GuestClockState state;
+  state.tick_count = QueryGuestTickCount();
+  std::lock_guard<tick_mutex_type> lock(tick_mutex_);
+  uint64_t tick_offset = state.tick_count * guest_system_time_ratio_.first /
+                         guest_system_time_ratio_.second;
+  state.system_time = guest_system_time_base_ + tick_offset;
+  return state;
+}
+
+void Clock::RestoreGuestClockState(const GuestClockState& state) {
+  if (cvars::clock_no_scaling) {
+    return;
+  }
+  uint64_t host_tick_count = QueryHostTickCount();
+  std::lock_guard<tick_mutex_type> lock(tick_mutex_);
+  last_host_tick_count_ = host_tick_count;
+  last_guest_tick_count_ = state.tick_count;
+  // Keep the guest system clock consistent with the restored tick count so it
+  // resumes from the saved time instead of jumping to the host clock.
+  uint64_t tick_offset =
+      last_guest_tick_count_ * guest_system_time_ratio_.first /
+      guest_system_time_ratio_.second;
+  guest_system_time_base_ = state.system_time - tick_offset;
+}
+
 uint64_t* Clock::GetGuestTickCountPointer() { return &last_guest_tick_count_; }
 uint64_t Clock::QueryGuestSystemTime() {
   if (cvars::clock_no_scaling) {
