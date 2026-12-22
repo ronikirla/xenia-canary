@@ -1247,11 +1247,19 @@ void Emulator::Pause() {
     return;
   }
   paused_ = true;
-  // Park the GPU worker first while every other subsystem (vblank interrupts,
-  // audio callbacks, guest CPU threads) is still running, so in-flight PM4
-  // waits can complete. Park the remaining workers only afterwards.
+  // Freeze guest-visible time once the GPU command processor is parked (it may
+  // need guest vblank work while parking), before waiting for the frame
+  // limiter to park, so time during the pause wait is not exposed to guest
+  // frame timing when resuming.
+  bool clock_suspended = false;
   if (graphics_system_) {
-    graphics_system_->Pause();
+    graphics_system_->Pause([&clock_suspended]() {
+      Clock::SuspendGuestClock();
+      clock_suspended = true;
+    });
+  }
+  if (!clock_suspended) {
+    Clock::SuspendGuestClock();
   }
   if (audio_system_) {
     audio_system_->Pause();
@@ -1291,6 +1299,10 @@ void Emulator::Resume() {
   }
   paused_ = false;
   XELOGD("! EMULATOR RESUMED !");
+
+  // Let guest time advance again from this point, discarding the paused
+  // duration, before anything that reads guest clocks can run.
+  Clock::ResumeGuestClock();
 
   if (graphics_system_) {
     graphics_system_->Resume();

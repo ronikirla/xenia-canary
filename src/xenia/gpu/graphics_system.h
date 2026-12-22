@@ -90,7 +90,10 @@ class GraphicsSystem {
   void EndTracing();
 
   bool is_paused() const { return paused_.load(); }
-  void Pause();
+  // after_command_processor_paused runs after the command processor has been
+  // parked, before waiting for the frame limiter to park.
+  void Pause(
+      std::function<void()> after_command_processor_paused = nullptr);
   void Resume();
 
   // Number of guest-requested swaps processed so far.

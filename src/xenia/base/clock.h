@@ -37,6 +37,10 @@ class Clock {
   };
   static GuestClockState CaptureGuestClockState();
   static void RestoreGuestClockState(const GuestClockState& state);
+  // Freezes guest-visible clocks while the emulator is paused so resuming
+  // does not expose the paused wall time to the guest. Nesting is supported.
+  static void SuspendGuestClock();
+  static void ResumeGuestClock();
 
   // Host ticks-per-second. Generally QueryHostTickFrequency should be used.
   // Either from platform suplied time source or from hardware directly.

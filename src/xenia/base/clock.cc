@@ -63,6 +63,24 @@ using tick_mutex_type = std::mutex;
 // std::mutex tick_mutex_;
 static tick_mutex_type tick_mutex_;
 
+// Number of active guest clock suspensions (Emulator::Pause nests with save
+// state and restore operations).
+static uint32_t guest_clock_suspend_count_ = 0;
+// Offset used to remove paused wall time from guest interrupt time.
+static uint64_t guest_interrupt_time_offset_ = 0;
+static uint64_t guest_interrupt_time_frozen_ = 0;
+
+// Advances the guest tick count to host_tick_count while tick_mutex_ is held.
+static void UpdateGuestClockLocked(uint64_t host_tick_count) {
+  uint64_t host_tick_delta = host_tick_count > last_host_tick_count_
+                                 ? host_tick_count - last_host_tick_count_
+                                 : 0;
+  last_host_tick_count_ = host_tick_count;
+  uint64_t guest_tick_delta = host_tick_delta * guest_tick_ratio_.first /
+                              guest_tick_ratio_.second;
+  last_guest_tick_count_ += guest_tick_delta;
+}
+
 static void RecomputeGuestSystemTimeRatio() {
   std::pair<uint64_t, uint64_t> frac(uint64_t(10000000), guest_tick_frequency_);
   reduce_fraction(frac);
@@ -102,14 +120,10 @@ uint64_t UpdateGuestClock() {
 
   std::unique_lock<tick_mutex_type> lock(tick_mutex_, std::defer_lock);
   if (lock.try_lock()) {
-    // Translate host tick count to guest tick count.
-    uint64_t host_tick_delta = host_tick_count > last_host_tick_count_
-                                   ? host_tick_count - last_host_tick_count_
-                                   : 0;
-    last_host_tick_count_ = host_tick_count;
-    uint64_t guest_tick_delta =
-        host_tick_delta * guest_tick_ratio_.first / guest_tick_ratio_.second;
-    last_guest_tick_count_ += guest_tick_delta;
+    if (guest_clock_suspend_count_ == 0) {
+      // Translate host tick count to guest tick count.
+      UpdateGuestClockLocked(host_tick_count);
+    }
     return last_guest_tick_count_;
   } else {
     // Wait until another thread has finished updating the clock.
@@ -207,6 +221,33 @@ void Clock::RestoreGuestClockState(const GuestClockState& state) {
   guest_system_time_base_ = state.system_time - tick_offset;
 }
 
+void Clock::SuspendGuestClock() {
+  if (cvars::clock_no_scaling) {
+    return;
+  }
+  std::lock_guard<tick_mutex_type> lock(tick_mutex_);
+  if (guest_clock_suspend_count_++ == 0) {
+    UpdateGuestClockLocked(Clock::QueryHostTickCount());
+    guest_interrupt_time_frozen_ =
+        Clock::QueryHostInterruptTime() - guest_interrupt_time_offset_;
+  }
+}
+
+void Clock::ResumeGuestClock() {
+  if (cvars::clock_no_scaling) {
+    return;
+  }
+  std::lock_guard<tick_mutex_type> lock(tick_mutex_);
+  if (guest_clock_suspend_count_ == 0) {
+    return;
+  }
+  if (--guest_clock_suspend_count_ == 0) {
+    last_host_tick_count_ = Clock::QueryHostTickCount();
+    guest_interrupt_time_offset_ =
+        Clock::QueryHostInterruptTime() - guest_interrupt_time_frozen_;
+  }
+}
+
 uint64_t* Clock::GetGuestTickCountPointer() { return &last_guest_tick_count_; }
 uint64_t Clock::QueryGuestSystemTime() {
   if (cvars::clock_no_scaling) {
@@ -218,7 +259,14 @@ uint64_t Clock::QueryGuestSystemTime() {
 }
 
 uint64_t Clock::QueryGuestInterruptTime() {
-  return Clock::QueryHostInterruptTime();
+  if (cvars::clock_no_scaling) {
+    return Clock::QueryHostInterruptTime();
+  }
+  std::lock_guard<tick_mutex_type> lock(tick_mutex_);
+  if (guest_clock_suspend_count_ != 0) {
+    return guest_interrupt_time_frozen_;
+  }
+  return Clock::QueryHostInterruptTime() - guest_interrupt_time_offset_;
 }
 
 uint32_t Clock::QueryGuestUptimeMillis() {

@@ -668,7 +668,8 @@ void GraphicsSystem::BeginTracing() {
 
 void GraphicsSystem::EndTracing() { command_processor_->EndTracing(); }
 
-void GraphicsSystem::Pause() {
+void GraphicsSystem::Pause(
+    std::function<void()> after_command_processor_paused) {
   if (paused_.exchange(true)) {
     return;
   }
@@ -677,6 +678,9 @@ void GraphicsSystem::Pause() {
   // emulator keep running, so PM4 waits for guest or interrupt work can still
   // be satisfied. Only then stop vblank interrupts.
   command_processor_->Pause();
+  if (after_command_processor_paused) {
+    after_command_processor_paused();
+  }
   frame_limiter_pause_requested_.store(true);
   if (frame_limiter_worker_thread_ &&
       frame_limiter_worker_thread_->thread() &&
