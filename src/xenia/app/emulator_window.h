@@ -268,6 +268,7 @@ class EmulatorWindow {
   void FileOpen();
   void FileClose();
   void ToggleEmulatorPause();
+  void AdvanceFrame();
   void ResetTitle();
   void ClearLoaderData();
   void InstallContent();

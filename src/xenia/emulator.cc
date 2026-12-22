@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include <chrono>
 #include <ranges>
 
 #include "xenia/emulator.h"
@@ -1307,6 +1308,22 @@ void Emulator::Resume() {
   if (kernel_state_) {
     kernel_state_->ResumeDispatchThread();
   }
+}
+
+bool Emulator::AdvanceFrame() {
+  if (!paused_.load() || !is_title_open() || restoring_.load() ||
+      !graphics_system_) {
+    return false;
+  }
+  const uint64_t previous_swap_count = graphics_system_->guest_swap_count();
+  Resume();
+  const bool advanced = graphics_system_->WaitForGuestSwapAfter(
+      previous_swap_count, std::chrono::milliseconds(5000));
+  Pause();
+  if (!advanced) {
+    XELOGW("Frame advance timed out waiting for a guest frame swap");
+  }
+  return advanced;
 }
 
 namespace {

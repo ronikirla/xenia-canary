@@ -11,6 +11,8 @@
 #define XENIA_GPU_GRAPHICS_SYSTEM_H_
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -91,6 +93,13 @@ class GraphicsSystem {
   void Pause();
   void Resume();
 
+  // Number of guest-requested swaps processed so far.
+  uint64_t guest_swap_count();
+  // Waits until the guest swap count changes from previous_swap_count, or
+  // until timeout expires. Returns whether a swap occurred.
+  bool WaitForGuestSwapAfter(uint64_t previous_swap_count,
+                             std::chrono::milliseconds timeout);
+
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
 
@@ -146,6 +155,9 @@ class GraphicsSystem {
   std::unique_ptr<CommandProcessor> command_processor_;
 
   std::atomic<bool> paused_{false};
+  std::mutex guest_swap_mutex_;
+  std::condition_variable guest_swap_cv_;
+  uint64_t guest_swap_count_ = 0;
   std::atomic<bool> frame_limiter_pause_requested_{false};
   std::atomic<bool> frame_limiter_parked_{false};
   // Set on resume; the vblank thread starts its deadline from now.

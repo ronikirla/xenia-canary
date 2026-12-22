@@ -531,6 +531,12 @@ void GraphicsSystem::MarkVblank() {
 }
 
 void GraphicsSystem::OnGuestSwap() {
+  {
+    std::lock_guard<std::mutex> lock(guest_swap_mutex_);
+    ++guest_swap_count_;
+  }
+  guest_swap_cv_.notify_all();
+
   const uint64_t now = Clock::QueryHostTickCount();
 
   if (!frame_rate_tick_frequency_) {
@@ -689,6 +695,21 @@ void GraphicsSystem::Resume() {
   frame_limiter_pause_requested_.store(false);
   vblank_deadline_reset_ = true;
   paused_.store(false);
+}
+
+uint64_t GraphicsSystem::guest_swap_count() {
+  std::lock_guard<std::mutex> lock(guest_swap_mutex_);
+  return guest_swap_count_;
+}
+
+bool GraphicsSystem::WaitForGuestSwapAfter(uint64_t previous_swap_count,
+                                           std::chrono::milliseconds timeout) {
+  std::unique_lock<std::mutex> lock(guest_swap_mutex_);
+  return guest_swap_cv_.wait_for(lock, timeout,
+                                 [this, previous_swap_count]() {
+                                   return guest_swap_count_ !=
+                                          previous_swap_count;
+                                 });
 }
 
 bool GraphicsSystem::Save(ByteStream* stream) {

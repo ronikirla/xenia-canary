@@ -188,6 +188,11 @@ DEFINE_string(
     "Ctrl+P).",
     "General");
 DEFINE_string(
+    frame_advance_hotkey, "Ctrl+F10",
+    "Keyboard hotkey to advance emulation by one frame. Pauses emulation if "
+    "it is not already paused.",
+    "General");
+DEFINE_string(
     reset_hotkey, "Ctrl+R",
     "Keyboard hotkey to reset (restart) the running title.",
     "General");
@@ -984,6 +989,10 @@ bool EmulatorWindow::Initialize() {
         MenuItem::Create(MenuItem::Type::kString, "&Pause/Resume",
                          cvars::pause_hotkey,
                          std::bind(&EmulatorWindow::ToggleEmulatorPause, this)));
+    file_menu->AddChild(MenuItem::Create(
+        MenuItem::Type::kString, "&Advance Frame",
+        cvars::frame_advance_hotkey,
+        std::bind(&EmulatorWindow::AdvanceFrame, this)));
     file_menu->AddChild(
         MenuItem::Create(MenuItem::Type::kString, "&Reset Title",
                          cvars::reset_hotkey,
@@ -1340,6 +1349,11 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
     e.set_handled(true);
     return;
   }
+  if (MatchesHotkey(cvars::frame_advance_hotkey, e)) {
+    AdvanceFrame();
+    e.set_handled(true);
+    return;
+  }
   if (MatchesHotkey(cvars::reset_hotkey, e)) {
     ResetTitle();
     e.set_handled(true);
@@ -1615,6 +1629,20 @@ void EmulatorWindow::ToggleEmulatorPause() {
                : fmt::format("Press {} to pause.", cvars::pause_hotkey),
         0);
   }
+  UpdateTitle();
+}
+
+void EmulatorWindow::AdvanceFrame() {
+  if (!emulator_->is_title_open()) {
+    return;
+  }
+  if (save_state_operation_in_progress_ || emulator_->IsRestoreInProgress()) {
+    return;
+  }
+  if (!emulator_->is_paused()) {
+    emulator_->Pause();
+  }
+  emulator_->AdvanceFrame();
   UpdateTitle();
 }
 

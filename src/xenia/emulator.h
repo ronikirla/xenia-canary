@@ -344,6 +344,9 @@ class Emulator {
 
   void Pause();
   void Resume();
+  // While paused, runs emulation until the next guest frame swap and pauses
+  // again. Returns whether a frame was advanced before timing out.
+  bool AdvanceFrame();
   bool is_paused() const { return paused_.load(); }
   // Whether the active GPU backend, platform and current execution state allow
   // saving and loading states at all. If not, out_reason describes why.
