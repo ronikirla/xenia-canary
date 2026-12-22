@@ -293,9 +293,20 @@ void XmaContextNew::Release() {
   assert_true(is_allocated());
 
   set_is_allocated(false);
-  auto context_ptr = memory()->TranslateVirtual(guest_ptr());
+  set_is_enabled(false);
+  // Reset all host decoder state so a title launched after this one starts
+  // from a clean context rather than inheriting the previous stream's loop or
+  // partial frame state.
+  remaining_subframe_blocks_in_output_buffer_ = 0;
   current_frame_remaining_subframes_ = 0;
+  loop_frame_output_limit_ = 0;
+  loop_start_skip_pending_ = false;
   last_stored_read_offset_ = UINT32_MAX;
+  reset_decoder_ = true;
+  input_buffer_.fill(0);
+  xma_frame_.fill(0);
+  raw_frame_.fill(0);
+  auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));  // Zero it.
 }
 

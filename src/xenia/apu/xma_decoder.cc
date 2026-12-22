@@ -285,7 +285,17 @@ void XmaDecoder::ReleaseAllContexts() {
       contexts_[i]->Release();
       context_bitmap_.Release(i);
     }
+    contexts_[i]->set_is_enabled(false);
   }
+  context_bitmap_.Reset();
+
+  // Reset the host-side register file to the initial state, keeping the
+  // context array address that Setup assigned.
+  uint32_t context_array_address =
+      register_file_[XmaRegister::ContextArrayAddress];
+  std::memset(register_file_.values, 0, sizeof(register_file_.values));
+  register_file_[XmaRegister::ContextArrayAddress] = context_array_address;
+  register_file_[XmaRegister::NextContextIndex] = 1;
 }
 
 bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {

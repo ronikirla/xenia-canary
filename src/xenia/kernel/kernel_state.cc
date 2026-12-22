@@ -955,10 +955,10 @@ void KernelState::InitXmpVolumePatch() {
 void KernelState::TerminateTitle(bool close_title_content) {
   XELOGD("KernelState::TerminateTitle");
 
-  // The timestamp bundle points into title memory; stop updating it before
-  // that memory is released.
+  // Stop the timestamp timer while title memory and objects are torn down. The
+  // bundle itself lives in persistent kernel memory and its pointer is kept, so
+  // the next title still has the guest KeTimeStampBundle variable updated.
   SuspendTimestampUpdates();
-  ke_timestamp_bundle_ptr_ = 0;
 
   if (XThread::IsInThread()) {
     // Guest requested termination (e.g. XamLoaderLaunchTitle). Only the
@@ -987,6 +987,7 @@ void KernelState::TerminateTitle(bool close_title_content) {
     }
 
     thread->Terminate(0);
+    ResumeTimestampUpdates();
     return;
   }
 
@@ -1110,6 +1111,9 @@ void KernelState::TerminateTitle(bool close_title_content) {
   // Nothing can run or look up the code of the unloaded modules anymore,
   // otherwise the code cache fills up after a few titles.
   processor()->ResetGuestCode();
+
+  // Allow the next title to receive timestamp updates again.
+  ResumeTimestampUpdates();
 }
 
 global_unique_lock_type KernelState::SuspendGuestThreadsAndLock() {
@@ -1728,15 +1732,20 @@ bool KernelState::Save(ByteStream* stream) {
 void KernelState::SuspendTimestampUpdates() {
   timestamp_timer_.reset();
   std::lock_guard<std::mutex> lock(timestamp_mutex_);
-  timestamp_updates_suspended_ = true;
+  ++timestamp_update_suspend_count_;
 }
 
 void KernelState::ResumeTimestampUpdates() {
+  bool should_start_timer = false;
   {
     std::lock_guard<std::mutex> lock(timestamp_mutex_);
-    timestamp_updates_suspended_ = false;
+    if (timestamp_update_suspend_count_ > 0) {
+      --timestamp_update_suspend_count_;
+    }
+    should_start_timer =
+        timestamp_update_suspend_count_ == 0 && ke_timestamp_bundle_ptr_ != 0;
   }
-  if (ke_timestamp_bundle_ptr_ && !timestamp_timer_) {
+  if (should_start_timer && !timestamp_timer_) {
     timestamp_timer_ = xe::threading::HighResolutionTimer::CreateRepeating(
         std::chrono::milliseconds(1),
         [this]() { this->UpdateKeTimestampBundle(); });
@@ -1745,7 +1754,7 @@ void KernelState::ResumeTimestampUpdates() {
 
 void KernelState::UpdateKeTimestampBundle() {
   std::lock_guard<std::mutex> lock(timestamp_mutex_);
-  if (timestamp_updates_suspended_ || !ke_timestamp_bundle_ptr_) {
+  if (timestamp_update_suspend_count_ != 0 || !ke_timestamp_bundle_ptr_) {
     return;
   }
   X_TIME_STAMP_BUNDLE* lpKeTimeStampBundle =
@@ -1799,7 +1808,7 @@ uint32_t KernelState::CreateKeTimestampBundle() {
   xe::store_and_swap<uint32_t>(&lpKeTimeStampBundle->padding, 0);
 
   ke_timestamp_bundle_ptr_ = pKeTimeStampBundle;
-  if (!timestamp_updates_suspended_) {
+  if (timestamp_update_suspend_count_ == 0) {
     timestamp_timer_ = xe::threading::HighResolutionTimer::CreateRepeating(
         std::chrono::milliseconds(1),
         [this]() { this->UpdateKeTimestampBundle(); });
@@ -1926,7 +1935,7 @@ bool KernelState::Restore(ByteStream* stream) {
 
   ke_timestamp_bundle_ptr_ = ke_timestamp_bundle_ptr;
   if (ke_timestamp_bundle_ptr_ && !timestamp_timer_ &&
-      !timestamp_updates_suspended_) {
+      timestamp_update_suspend_count_ == 0) {
     timestamp_timer_ = xe::threading::HighResolutionTimer::CreateRepeating(
         std::chrono::milliseconds(1),
         [this]() { this->UpdateKeTimestampBundle(); });

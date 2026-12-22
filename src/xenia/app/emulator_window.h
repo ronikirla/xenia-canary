@@ -267,6 +267,8 @@ class EmulatorWindow {
   void OnMouseUp(const ui::MouseEvent& e);
   void FileOpen();
   void FileClose();
+  void ToggleEmulatorPause();
+  void ResetTitle();
   void ClearLoaderData();
   void InstallContent();
   void ExtractZarchive();

@@ -990,10 +990,19 @@ bool Win32Window::HandleKeyboard(
       !!(GetKeyState(VK_MENU) & 0x8000), !!(GetKeyState(VK_CAPITAL) & 0x1));
   switch (message) {
     case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
       OnKeyDown(e, destruction_receiver);
       break;
     case WM_KEYUP:
+    case WM_SYSKEYUP:
       OnKeyUp(e, destruction_receiver);
+      // F10 is the system key for activating the menu bar, but the menus are
+      // rendered by ImGui, so don't let DefWindowProc enter menu mode and
+      // consume later key presses.
+      if (message == WM_SYSKEYUP && !e.is_alt_pressed() &&
+          e.virtual_key() == VirtualKey::kF10) {
+        e.set_handled(true);
+      }
       break;
     case WM_CHAR: {
       // Guarantee input driver receives the unicode corresponding to its

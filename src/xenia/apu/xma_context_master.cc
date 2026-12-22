@@ -151,6 +151,18 @@ void XmaContextMaster::Release() {
   assert_true(is_allocated_ == true);
 
   set_is_allocated(false);
+  set_is_enabled(false);
+  packets_skip_ = 0;
+  is_stream_done_ = false;
+  split_frame_len_ = 0;
+  split_frame_len_partial_ = 0;
+  split_frame_padding_start_ = 0;
+  xma_frame_.fill(0);
+  raw_frame_.fill(0);
+  if (av_context_) {
+    // Force the codec to be recreated on the next stream.
+    av_context_->sample_rate = 0;
+  }
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));  // Zero it.
 }

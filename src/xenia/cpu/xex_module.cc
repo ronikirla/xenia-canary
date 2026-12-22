@@ -1227,7 +1227,20 @@ bool XexModule::Unload() {
   if (!is_patch()) {
     assert_not_zero(base_address_);
 
-    memory()->LookupHeap(base_address_)->Release(base_address_);
+    auto* heap = memory()->LookupHeap(base_address_);
+    if (heap) {
+      // Clear the image so the next title doesn't see stale code or data.
+      uint32_t region_size = 0;
+      if (heap->QuerySize(base_address_, &region_size)) {
+        uint8_t* host_address = heap->TranslateRelative<uint8_t*>(
+            base_address_ - heap->heap_base());
+        if (xe::memory::Protect(host_address, region_size,
+                                xe::memory::PageAccess::kReadWrite, nullptr)) {
+          std::memset(host_address, 0, region_size);
+        }
+      }
+      heap->Release(base_address_);
+    }
   }
 
   xex_header_mem_.resize(0);

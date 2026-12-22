@@ -171,6 +171,10 @@ void XmaContextFake::Release() {
   assert_true(is_allocated_ == true);
 
   set_is_allocated(false);
+  set_is_enabled(false);
+  remaining_subframe_blocks_in_output_buffer_ = 0;
+  current_frame_remaining_subframes_ = 0;
+  fake_frame_.fill(0);
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));  // Zero it.
 }

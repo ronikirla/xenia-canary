@@ -334,7 +334,8 @@ class KernelState {
   bool Save(ByteStream* stream);
   bool Restore(ByteStream* stream);
   // Stops/resumes the 1 ms guest timestamp bundle timer so it cannot write
-  // guest memory while a save state is being serialized or restored.
+  // guest memory while a save state is being serialized or restored. Suspends
+  // nest, so title teardown does not undo an outer save state suspension.
   void SuspendTimestampUpdates();
   void ResumeTimestampUpdates();
   // Parks the deferred dispatch worker between callbacks while the emulator
@@ -442,7 +443,7 @@ class KernelState {
   uint32_t ke_timestamp_bundle_ptr_ = 0;
   std::unique_ptr<xe::threading::HighResolutionTimer> timestamp_timer_;
   std::mutex timestamp_mutex_;
-  bool timestamp_updates_suspended_ = false;
+  uint32_t timestamp_update_suspend_count_ = 0;
 
   std::atomic<bool> dispatch_thread_paused_{false};
   xe::threading::Fence dispatch_thread_pause_fence_;

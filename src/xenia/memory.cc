@@ -791,6 +791,22 @@ void Memory::ReleaseTitleAllocations(
     });
   };
 
+  // A title launched after another one in the same process must see zeroed
+  // memory like after a fresh start, since games may rely on newly allocated
+  // memory being zeroed.
+  auto zero_allocation = [](BaseHeap* heap, uint32_t base_address,
+                            uint32_t size) {
+    if (!size) {
+      return;
+    }
+    uint8_t* host_address = heap->TranslateRelative<uint8_t*>(
+        base_address - heap->heap_base());
+    if (memory::Protect(host_address, size, memory::PageAccess::kReadWrite,
+                        nullptr)) {
+      std::memset(host_address, 0, size);
+    }
+  };
+
   uint32_t released_count = 0;
   uint64_t released_size = 0;
 
@@ -802,12 +818,16 @@ void Memory::ReleaseTitleAllocations(
       }
 
       // The same physical memory may be mapped in several views, so only the
-      // view is released here and the physical memory below.
+      // view is released here and the physical memory below. Zero the memory
+      // before releasing it so another thread can't claim and modify it in
+      // between.
+      if (heap->heap_type() != HeapType::kGuestPhysical) {
+        zero_allocation(heap, base_address, size);
+      }
       const bool released =
           heap->heap_type() == HeapType::kGuestPhysical
               ? static_cast<PhysicalHeap*>(heap)->ReleaseView(base_address)
               : heap->Release(base_address);
-
       if (released) {
         released_count++;
         released_size += size;
@@ -828,6 +848,7 @@ void Memory::ReleaseTitleAllocations(
   for (const auto& [base_address, size] : heaps_.physical.GetAllocations()) {
     if (!system_physical_allocations_.contains(base_address) &&
         !contains_any(preserved_physical_addresses, base_address, size)) {
+      zero_allocation(&heaps_.physical, base_address, size);
       heaps_.physical.Release(base_address);
     }
   }

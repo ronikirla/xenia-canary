@@ -182,6 +182,15 @@ DEFINE_string(
     save_state_next_slot_hotkey, "PageDown",
     "Keyboard hotkey to select the next quick save state slot.",
     "General");
+DEFINE_string(
+    pause_hotkey, "F10",
+    "Keyboard hotkey to pause or resume emulation (for example F10 or "
+    "Ctrl+P).",
+    "General");
+DEFINE_string(
+    reset_hotkey, "Ctrl+R",
+    "Keyboard hotkey to reset (restart) the running title.",
+    "General");
 
 namespace xe {
 namespace app {
@@ -229,8 +238,8 @@ std::string TrimHotkeyToken(const std::string& token) {
   return token.substr(begin, end - begin);
 }
 
-bool ParseSaveStateHotkey(const std::string& spec, ui::VirtualKey* out_key,
-                          bool* out_ctrl, bool* out_shift, bool* out_alt) {
+bool ParseHotkey(const std::string& spec, ui::VirtualKey* out_key,
+                 bool* out_ctrl, bool* out_shift, bool* out_alt) {
   *out_key = ui::VirtualKey::kNone;
   *out_ctrl = false;
   *out_shift = false;
@@ -328,13 +337,12 @@ bool ParseSaveStateHotkey(const std::string& spec, ui::VirtualKey* out_key,
   return false;
 }
 
-bool MatchesSaveStateHotkey(const std::string& spec,
-                            const ui::KeyEvent& e) {
+bool MatchesHotkey(const std::string& spec, const ui::KeyEvent& e) {
   ui::VirtualKey key = ui::VirtualKey::kNone;
   bool ctrl = false;
   bool shift = false;
   bool alt = false;
-  if (!ParseSaveStateHotkey(spec, &key, &ctrl, &shift, &alt)) {
+  if (!ParseHotkey(spec, &key, &ctrl, &shift, &alt)) {
     return false;
   }
   return e.virtual_key() == key && e.is_ctrl_pressed() == ctrl &&
@@ -973,6 +981,14 @@ bool EmulatorWindow::Initialize() {
                          std::bind(&EmulatorWindow::FileOpen, this)));
     file_menu->AddChild(std::move(recent_menu));
     file_menu->AddChild(
+        MenuItem::Create(MenuItem::Type::kString, "&Pause/Resume",
+                         cvars::pause_hotkey,
+                         std::bind(&EmulatorWindow::ToggleEmulatorPause, this)));
+    file_menu->AddChild(
+        MenuItem::Create(MenuItem::Type::kString, "&Reset Title",
+                         cvars::reset_hotkey,
+                         std::bind(&EmulatorWindow::ResetTitle, this)));
+    file_menu->AddChild(
         MenuItem::Create(MenuItem::Type::kString, "&Stop Game",
                          std::bind(&EmulatorWindow::FileClose, this)));
     file_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
@@ -1299,24 +1315,39 @@ void EmulatorWindow::OnKeyDown(ui::KeyEvent& e) {
     return;
   }
 
-  if (MatchesSaveStateHotkey(cvars::save_state_save_hotkey, e)) {
+  if (MatchesHotkey(cvars::save_state_save_hotkey, e)) {
     SaveStateToCurrentSlot();
     e.set_handled(true);
     return;
   }
-  if (MatchesSaveStateHotkey(cvars::save_state_load_hotkey, e)) {
+  if (MatchesHotkey(cvars::save_state_load_hotkey, e)) {
     LoadStateFromCurrentSlot();
     e.set_handled(true);
     return;
   }
-  if (MatchesSaveStateHotkey(cvars::save_state_prev_slot_hotkey, e)) {
+  if (MatchesHotkey(cvars::save_state_prev_slot_hotkey, e)) {
     SelectPreviousSaveStateSlot();
     e.set_handled(true);
     return;
   }
-  if (MatchesSaveStateHotkey(cvars::save_state_next_slot_hotkey, e)) {
+  if (MatchesHotkey(cvars::save_state_next_slot_hotkey, e)) {
     SelectNextSaveStateSlot();
     e.set_handled(true);
+    return;
+  }
+  if (MatchesHotkey(cvars::pause_hotkey, e)) {
+    ToggleEmulatorPause();
+    e.set_handled(true);
+    return;
+  }
+  if (MatchesHotkey(cvars::reset_hotkey, e)) {
+    ResetTitle();
+    e.set_handled(true);
+    return;
+  }
+
+  // Leave system key combinations such as Alt+F4 to the windowing system.
+  if (e.is_alt_pressed()) {
     return;
   }
 
@@ -1556,9 +1587,68 @@ void EmulatorWindow::FileOpen() {
 }
 
 void EmulatorWindow::FileClose() {
+  if (emulator_->is_paused()) {
+    emulator_->Resume();
+  }
   emulator_->TerminateTitle();
   ClearLoaderData();
   UpdateTitle();
+}
+
+void EmulatorWindow::ToggleEmulatorPause() {
+  if (!emulator_->is_title_open()) {
+    return;
+  }
+  if (save_state_operation_in_progress_ || emulator_->IsRestoreInProgress()) {
+    return;
+  }
+  if (emulator_->is_paused()) {
+    emulator_->Resume();
+  } else {
+    emulator_->Pause();
+  }
+  const bool paused = emulator_->is_paused();
+  if (imgui_drawer_) {
+    new xe::ui::HostNotificationWindow(
+        imgui_drawer(), paused ? "Emulation Paused" : "Emulation Resumed",
+        paused ? fmt::format("Press {} to resume.", cvars::pause_hotkey)
+               : fmt::format("Press {} to pause.", cvars::pause_hotkey),
+        0);
+  }
+  UpdateTitle();
+}
+
+void EmulatorWindow::ResetTitle() {
+  if (!emulator_->is_title_open()) {
+    return;
+  }
+  if (save_state_operation_in_progress_ || emulator_->IsRestoreInProgress()) {
+    return;
+  }
+  auto xam =
+      emulator_->kernel_state()->GetKernelModule<kernel::xam::XamModule>(
+          "xam.xex");
+  if (!xam || xam->loader_data().host_path.empty()) {
+    return;
+  }
+  const std::filesystem::path host_path =
+      xe::to_path(xam->loader_data().host_path);
+  if (emulator_->is_paused()) {
+    emulator_->Resume();
+  }
+  emulator_->TerminateTitle();
+  ClearLoaderData();
+  const xe::X_STATUS result = RunTitle(host_path);
+  if (result != X_STATUS_SUCCESS) {
+    ClearLoaderData();
+    UpdateTitle();
+    XELOGE("Failed to reset title: {}", xe::path_to_utf8(host_path));
+    if (imgui_drawer_) {
+      new xe::ui::HostNotificationWindow(
+          imgui_drawer(), "Reset Failed",
+          "The current title could not be restarted.", 0);
+    }
+  }
 }
 
 void EmulatorWindow::ExitToDashboard() {
@@ -2296,6 +2386,10 @@ void EmulatorWindow::UpdateTitle() {
     sb.AppendFormat(" (@{:.2f}x)", Clock::guest_time_scalar());
   }
 
+  if (emulator()->is_paused()) {
+    sb.Append(" | Paused");
+  }
+
   if (initializing_shader_storage_) {
     sb.Append(" (Preloading shaders\u2026)");
   }
@@ -2800,6 +2894,12 @@ xe::X_STATUS EmulatorWindow::RunTitle(
   // Prevent crashing the emulator by not loading a game if a game is already
   // loaded.
   auto abs_path = std::filesystem::absolute(path_to_file);
+
+  // A title must start with the emulator running, not paused from a previous
+  // title or a manual pause.
+  if (emulator_->is_paused()) {
+    emulator_->Resume();
+  }
 
   auto extension = CanonicalizeFileExtension(abs_path);
 
