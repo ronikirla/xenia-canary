@@ -188,10 +188,11 @@ DEFINE_string(
     "Ctrl+P).",
     "General");
 DEFINE_string(
-    frame_advance_hotkey, "Ctrl+F10",
+    frame_advance_hotkey, "Insert",
     "Keyboard hotkey to advance emulation by one frame. Pauses emulation if "
     "it is not already paused.",
     "General");
+UPDATE_from_string(frame_advance_hotkey, 2026, 12, 22, 12, "Ctrl+F10");
 DEFINE_string(
     reset_hotkey, "Ctrl+R",
     "Keyboard hotkey to reset (restart) the running title.",
