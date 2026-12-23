@@ -34,6 +34,7 @@ class Clock {
   struct GuestClockState {
     uint64_t tick_count = 0;
     uint64_t system_time = 0;
+    uint64_t interrupt_time = 0;
   };
   static GuestClockState CaptureGuestClockState();
   static void RestoreGuestClockState(const GuestClockState& state);
@@ -41,6 +42,8 @@ class Clock {
   // does not expose the paused wall time to the guest. Nesting is supported.
   static void SuspendGuestClock();
   static void ResumeGuestClock();
+  // Returns whether the guest clock is currently frozen.
+  static bool IsGuestClockSuspended();
 
   // Host ticks-per-second. Generally QueryHostTickFrequency should be used.
   // Either from platform suplied time source or from hardware directly.

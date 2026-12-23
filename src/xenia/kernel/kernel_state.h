@@ -277,8 +277,18 @@ class KernelState {
   // This DOES NOT RETURN if called from a guest thread!
   // Terminates all title-owned state. close_title_content is false when
   // restoring the same title in place, which still needs its mounted content
-  // to reload modules and reopen files.
-  void TerminateTitle(bool close_title_content = true);
+  // to reload modules and reopen files. preserve_user_modules keeps the user
+  // modules and their generated guest code alive for UserModule::Restore to
+  // reuse instead of unloading them and clearing the code cache.
+  void TerminateTitle(bool close_title_content = true,
+                      bool preserve_user_modules = false);
+  // Takes a user module preserved by TerminateTitle for reuse by a same-title
+  // save-state restore, or returns null if no matching module was preserved.
+  object_ref<UserModule> TakePreservedUserModule(
+      const std::string_view path);
+  // Detaches and drops preserved user modules that were not claimed by a
+  // restore, without touching guest memory of the restored title.
+  void DiscardPreservedUserModules();
   // Guest addresses inside allocations owned by host threads, which must
   // survive the release of title memory.
   std::vector<uint32_t> GetHostThreadGuestAddresses();
@@ -425,6 +435,9 @@ class KernelState {
   object_ref<UserModule> executable_module_;
   std::vector<object_ref<KernelModule>> kernel_modules_;
   std::vector<object_ref<UserModule>> user_modules_;
+  // User modules kept alive across in-place same-title restore so their
+  // generated guest code can be reused.
+  std::vector<object_ref<UserModule>> preserved_user_modules_;
   std::vector<TerminateNotification> terminate_notifications_;
   // Guest thread that requested title termination, until it has exited.
   object_ref<XThread> terminating_thread_;

@@ -10,6 +10,7 @@
 #ifndef XENIA_CPU_PROCESSOR_H_
 #define XENIA_CPU_PROCESSOR_H_
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -117,6 +118,12 @@ class Processor {
   // terminated title are removed. Functions of the modules that remain (kernel
   // trampolines) are generated again when called next.
   void ResetGuestCode();
+  // While active, host-side guest function translation freezes the guest
+  // clock so frame advance does not expose JIT compilation stalls as elapsed
+  // guest frames and vblank catch-up.
+  void SetFrameAdvanceActive(bool active) {
+    frame_advancing_.store(active, std::memory_order_relaxed);
+  }
 
   Function* LookupFunction(uint32_t address);
   Module* LookupModule(uint32_t address);
@@ -281,6 +288,7 @@ class Processor {
 
   EntryTable entry_table_;
   xe::global_critical_region global_critical_region_;
+  std::atomic<bool> frame_advancing_{false};
   ExecutionState execution_state_ = ExecutionState::kPaused;
   std::vector<std::unique_ptr<Module>> modules_;
   Module* builtin_module_ = nullptr;

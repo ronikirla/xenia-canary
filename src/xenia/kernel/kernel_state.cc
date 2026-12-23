@@ -123,6 +123,7 @@ KernelState::~KernelState() {
   }
 
   executable_module_.reset();
+  DiscardPreservedUserModules();
   user_modules_.clear();
   kernel_modules_.clear();
 
@@ -952,7 +953,28 @@ void KernelState::InitXmpVolumePatch() {
   xmp_volume_patch_ = XmpVolumePatch::CreateForTitle(title_id(), this);
 }
 
-void KernelState::TerminateTitle(bool close_title_content) {
+object_ref<UserModule> KernelState::TakePreservedUserModule(
+    const std::string_view path) {
+  for (auto it = preserved_user_modules_.begin();
+       it != preserved_user_modules_.end(); ++it) {
+    if ((*it)->path() == path) {
+      object_ref<UserModule> module = std::move(*it);
+      preserved_user_modules_.erase(it);
+      return module;
+    }
+  }
+  return nullptr;
+}
+
+void KernelState::DiscardPreservedUserModules() {
+  for (auto& module : preserved_user_modules_) {
+    module->DiscardPreservedForRestore();
+  }
+  preserved_user_modules_.clear();
+}
+
+void KernelState::TerminateTitle(bool close_title_content,
+                                 bool preserve_user_modules) {
   XELOGD("KernelState::TerminateTitle");
 
   // Stop the timestamp timer while title memory and objects are torn down. The
@@ -1078,20 +1100,41 @@ void KernelState::TerminateTitle(bool close_title_content) {
   xboxkrnl::ResetVideoVariables(memory());
 
   // Third: Unload all user modules (including the executable).
-  for (size_t i = 0; i < user_modules_.size(); i++) {
-    // Drop the reference of modules the title loaded and never unloaded,
-    // otherwise they (and their code) outlive the title.
-    if (user_modules_[i]->has_guest_load_reference_) {
-      user_modules_[i]->has_guest_load_reference_ = false;
-      user_modules_[i]->Release();
+  if (preserve_user_modules) {
+    // Same-title save-state restore: keep the existing user modules and their
+    // generated guest code alive for UserModule::Restore to reuse, so restored
+    // threads do not have to recompile already translated functions.
+    DiscardPreservedUserModules();
+    for (size_t i = 0; i < user_modules_.size(); i++) {
+      if (user_modules_[i]->has_guest_load_reference_) {
+        user_modules_[i]->has_guest_load_reference_ = false;
+        user_modules_[i]->Release();
+      }
+      user_modules_[i]->ReleaseHandle();
     }
+    preserved_user_modules_ = std::move(user_modules_);
+    user_modules_.clear();
+  } else {
+    for (size_t i = 0; i < user_modules_.size(); i++) {
+      // Drop the reference of modules the title loaded and never unloaded,
+      // otherwise they (and their code) outlive the title.
+      if (user_modules_[i]->has_guest_load_reference_) {
+        user_modules_[i]->has_guest_load_reference_ = false;
+        user_modules_[i]->Release();
+      }
 
-    user_modules_[i]->ReleaseHandle();
+      user_modules_[i]->ReleaseHandle();
+    }
+    user_modules_.clear();
   }
-  user_modules_.clear();
 
   // Release all objects in the object table.
   object_table_.PurgeAllObjects();
+  if (!preserve_user_modules) {
+    // Drop any modules left over from an aborted same-title restore without
+    // touching guest memory that may already have been replaced.
+    DiscardPreservedUserModules();
+  }
 
   // Unregister all notify listeners.
   notify_listeners_.clear();
@@ -1108,9 +1151,11 @@ void KernelState::TerminateTitle(bool close_title_content) {
   // Unset the executable module.
   executable_module_ = nullptr;
 
-  // Nothing can run or look up the code of the unloaded modules anymore,
-  // otherwise the code cache fills up after a few titles.
-  processor()->ResetGuestCode();
+  if (!preserve_user_modules) {
+    // Nothing can run or look up the code of the unloaded modules anymore,
+    // otherwise the code cache fills up after a few titles.
+    processor()->ResetGuestCode();
+  }
 
   // Allow the next title to receive timestamp updates again.
   ResumeTimestampUpdates();
@@ -1952,11 +1997,16 @@ bool KernelState::Restore(ByteStream* stream) {
     if (!executable_module) {
       XELOGE("Could not find restored executable module {}",
              executable_module_path);
+      DiscardPreservedUserModules();
       object_table_.FinishRestore();
       return false;
     }
     SetExecutableModule(executable_module);
   }
+
+  // User modules preserved from the old title that the restored state does not
+  // contain must be detached instead of unloading into restored memory.
+  DiscardPreservedUserModules();
 
   if (stream->has_error()) {
     object_table_.FinishRestore();

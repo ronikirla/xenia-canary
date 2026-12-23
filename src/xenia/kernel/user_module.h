@@ -89,6 +89,10 @@ class UserModule : public XModule {
                                const size_t length);
   X_STATUS LoadContinue();
   X_STATUS Unload();
+  // Removes a preserved module from the processor and detaches its guest
+  // allocations without touching restored title memory. Used when a module
+  // preserved for an in-place restore is not reused.
+  void DiscardPreservedForRestore();
 
   uint32_t GetProcAddressByOrdinal(uint16_t ordinal) override;
   uint32_t GetProcAddressByName(const std::string_view name) override;

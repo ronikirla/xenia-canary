@@ -13,6 +13,7 @@
 #include "xenia/base/atomic.h"
 #include "xenia/base/byte_order.h"
 #include "xenia/base/byte_stream.h"
+#include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/debugging.h"
 #include "xenia/base/exception_handler.h"
@@ -367,8 +368,20 @@ bool Processor::DemandFunction(Function* function) {
   if (symbol_status == Symbol::Status::kNew) {
     // Symbol is undefined, so define now.
     assert_true(function->is_guest());
-    if (!frontend_->DefineFunction(static_cast<GuestFunction*>(function),
-                                   debug_info_flags_)) {
+    // During frame advance, hide host JIT compilation time from the guest so
+    // it does not advance extra frames/vblanks while the main thread stalls in
+    // translation after a save-state restore or on first visiting code.
+    const bool freeze_clock =
+        frame_advancing_.load(std::memory_order_relaxed);
+    if (freeze_clock) {
+      Clock::SuspendGuestClock();
+    }
+    const bool defined = frontend_->DefineFunction(
+        static_cast<GuestFunction*>(function), debug_info_flags_);
+    if (freeze_clock) {
+      Clock::ResumeGuestClock();
+    }
+    if (!defined) {
       function->set_status(Symbol::Status::kFailed);
       return false;
     }

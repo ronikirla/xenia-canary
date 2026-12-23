@@ -216,10 +216,25 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
                 continue;
               }
 
+              // While the guest clock is frozen (emulator pause, or frame
+              // advance hiding a host JIT compilation stall), do not deliver
+              // extra vblank beats or drift the vblank counter.
+              if (Clock::IsGuestClockSuspended()) {
+                xe::threading::Sleep(std::chrono::milliseconds(1));
+                continue;
+              }
+
               register_file()->values[XE_GPU_REG_D1MODE_V_COUNTER] +=
                   GetResolution().second;
 
 #if XE_PLATFORM_WIN32
+              if (vblank_deadline_reset_.exchange(false)) {
+                // Resuming after a pause or loading a save state while paused
+                // may have moved the guest clock; do not compare the restored
+                // time against the pre-pause deadline or vblank interrupts
+                // will fire immediately to catch up.
+                last_frame_time = Clock::QueryGuestTickCount();
+              }
               if (cvars::vsync) {
                 const uint64_t current_time = Clock::QueryGuestTickCount();
                 const uint64_t tick_freq = Clock::guest_tick_frequency();

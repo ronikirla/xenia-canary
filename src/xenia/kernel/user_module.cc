@@ -432,20 +432,30 @@ bool UserModule::Save(ByteStream* stream) {
   return !stream->has_error();
 }
 
+void UserModule::DiscardPreservedForRestore() {
+  if (processor_module_) {
+    if (kernel_state_ && kernel_state_->processor()) {
+      kernel_state_->processor()->RemoveModule(processor_module_);
+    }
+    processor_module_ = nullptr;
+  }
+  // The guest loader data and object body belong to the old/restored memory
+  // image, not allocations this host object owns; do not let the destructor
+  // free them through the restored heap.
+  hmodule_ptr_ = 0;
+  DetachGuestObjectAllocation();
+}
+
 object_ref<UserModule> UserModule::Restore(KernelState* kernel_state,
                                            ByteStream* stream) {
-  auto module = new UserModule(nullptr);
-  module->kernel_state_ = kernel_state;
-
-  if (!module->RestoreObject(stream)) {
-    delete module;
+  RestoredObjectState object_state;
+  if (!ReadRestoredObjectState(stream, &object_state)) {
     return nullptr;
   }
 
   // XModule::Save writes the signature, path and loader data after the base
   // XObject fields once.
   if (stream->Read<uint32_t>() != kModuleSaveSignature) {
-    module->AbortRestore();
     return nullptr;
   }
   auto path = stream->Read<std::string>();
@@ -469,41 +479,76 @@ object_ref<UserModule> UserModule::Restore(KernelState* kernel_state,
   if (stream->has_error() || path.empty() || !hmodule_ptr ||
       (module_format != kModuleFormatXex &&
        module_format != kModuleFormatElf)) {
-    module->AbortRestore();
     return nullptr;
   }
 
-  // Reconstruct the host-side processor module (headers, imports, executable
-  // range) from the mounted storage. The saved memory will replace the guest
-  // memory contents and loader data right after restoring the kernel state.
+  // When restoring the same title in place, the previous title's modules were
+  // kept alive with their generated guest code. Reuse a matching module so
+  // restored threads continue into already translated functions instead of
+  // stalling on JIT compilation during the first frames after loading.
+  bool reused_module = false;
+  object_ref<UserModule> module = kernel_state->TakePreservedUserModule(path);
+  if (module) {
+    if (module->module_format_ == static_cast<ModuleFormat>(module_format) &&
+        module->processor_module_) {
+      reused_module = true;
+    } else {
+      module->DiscardPreservedForRestore();
+      module.reset();
+    }
+  }
+  if (!module) {
+    module = object_ref<UserModule>(new UserModule(nullptr));
+  }
+  module->kernel_state_ = kernel_state;
+
+  auto fail_restore = [&]() -> object_ref<UserModule> {
+    module->hmodule_ptr_ = 0;
+    module->DetachRestoredObjectState();
+    module->DiscardPreservedForRestore();
+    return nullptr;
+  };
+
+  if (!module->ApplyRestoredObjectState(std::move(object_state))) {
+    return fail_restore();
+  }
   module->hmodule_ptr_ = hmodule_ptr;
-  auto result = module->LoadFromFile(path);
-  if (XFAILED(result)) {
-    XELOGD("UserModule::Restore LoadFromFile({}) FAILED - code {:08X}", path,
-           result);
-    module->hmodule_ptr_ = 0;
-    module->AbortRestore();
-    return nullptr;
-  }
 
-  // Register before continuing the load so imports referring back to this or
-  // another already registered module resolve to the restored instances
-  // instead of loading a second copy from storage.
-  if (!kernel_state->RegisterUserModule(retain_object(module))) {
-    XELOGW("UserModule::Restore: module {} already registered", module->path());
-    module->hmodule_ptr_ = 0;
-    module->AbortRestore();
-    return nullptr;
-  }
-  if (module->module_format_ == kModuleFormatXex) {
-    auto continue_result = module->LoadContinue();
-    if (XFAILED(continue_result)) {
-      XELOGE("UserModule::Restore LoadContinue({}) FAILED - code {:08X}", path,
-             continue_result);
-      kernel_state->UnregisterUserModule(module);
-      module->hmodule_ptr_ = 0;
-      module->AbortRestore();
-      return nullptr;
+  if (!reused_module) {
+    // Reconstruct the host-side processor module (headers, imports, executable
+    // range) from the mounted storage. The saved memory will replace the guest
+    // memory contents and loader data right after restoring the kernel state.
+    auto result = module->LoadFromFile(path);
+    if (XFAILED(result)) {
+      XELOGD("UserModule::Restore LoadFromFile({}) FAILED - code {:08X}", path,
+             result);
+      return fail_restore();
+    }
+
+    // Register before continuing the load so imports referring back to this or
+    // another already registered module resolve to the restored instances
+    // instead of loading a second copy from storage.
+    if (!kernel_state->RegisterUserModule(retain_object(module.get()))) {
+      XELOGW("UserModule::Restore: module {} already registered",
+             module->path());
+      return fail_restore();
+    }
+    if (module->module_format_ == kModuleFormatXex) {
+      auto continue_result = module->LoadContinue();
+      if (XFAILED(continue_result)) {
+        XELOGE("UserModule::Restore LoadContinue({}) FAILED - code {:08X}",
+               path, continue_result);
+        kernel_state->UnregisterUserModule(module.get());
+        return fail_restore();
+      }
+    }
+  } else {
+    // The preserved module already has its processor module, imports and
+    // generated guest code; put it back into the restored title's module list.
+    if (!kernel_state->RegisterUserModule(retain_object(module.get()))) {
+      XELOGW("UserModule::Restore: module {} already registered",
+             module->path());
+      return fail_restore();
     }
   }
 
@@ -525,7 +570,7 @@ object_ref<UserModule> UserModule::Restore(KernelState* kernel_state,
     module->Retain();
   }
 
-  return object_ref<UserModule>(module);
+  return module;
 }
 
 void UserModule::Dump() {

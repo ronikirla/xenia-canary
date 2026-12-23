@@ -62,7 +62,7 @@ namespace xe {
 constexpr fourcc_t kEmulatorSaveSignature = make_fourcc("XSAV");
 constexpr fourcc_t kEmulatorSaveTrailerSignature = make_fourcc("VASX");
 // Version of the emulator save state container layout (header and trailer).
-constexpr uint32_t kEmulatorSaveFormatVersion = 3;
+constexpr uint32_t kEmulatorSaveFormatVersion = 4;
 static constexpr std::string_view kDefaultGameSymbolicLink = "GAME:";
 static constexpr std::string_view kDefaultPartitionSymbolicLink = "D:";
 static constexpr std::string_view kDefaultUpdateSymbolicLink = "UPDATE:";

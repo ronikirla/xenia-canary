@@ -248,8 +248,29 @@ class XObject {
   void set_priority_increment(uint32_t inc) { priority_increment_ = inc; }
 
  protected:
+  // Base XObject state read from a save state before deciding which object
+  // instance should receive it (modules may reuse a preserved instance).
+  struct RestoredObjectState {
+    bool allocated_guest_object = false;
+    uint32_t guest_object_ptr = 0;
+    uint32_t guest_object_type_ptr = 0;
+    uint32_t priority_increment = 0;
+    std::string name;
+    std::vector<X_HANDLE> handles;
+  };
+
   bool SaveObject(ByteStream* stream);
   bool RestoreObject(ByteStream* stream);
+  // Reads the base XObject fields without modifying this object or the object
+  // table.
+  static bool ReadRestoredObjectState(ByteStream* stream,
+                                      RestoredObjectState* out_state);
+  // Applies previously read fields to this object, validating and attaching
+  // its restored handles in the object table.
+  bool ApplyRestoredObjectState(RestoredObjectState&& state);
+  // Detaches handles attached by ApplyRestoredObjectState without releasing
+  // this object.
+  void DetachRestoredObjectState();
   // Detaches a partially restored object from the object table and releases
   // its creation reference. Use instead of a plain delete if RestoreObject
   // already succeeded. May delete this.

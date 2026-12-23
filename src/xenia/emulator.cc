@@ -1328,10 +1328,12 @@ bool Emulator::AdvanceFrame() {
     return false;
   }
   const uint64_t previous_swap_count = graphics_system_->guest_swap_count();
+  processor_->SetFrameAdvanceActive(true);
   Resume();
   const bool advanced = graphics_system_->WaitForGuestSwapAfter(
       previous_swap_count, std::chrono::milliseconds(5000));
   Pause();
+  processor_->SetFrameAdvanceActive(false);
   if (!advanced) {
     XELOGW("Frame advance timed out waiting for a guest frame swap");
   }
@@ -1371,6 +1373,9 @@ void WriteSaveStateHeader(ByteStream* stream, const SaveStateHeader& header) {
     stream->Write<uint64_t>(header.clock_state.tick_count);
     stream->Write<uint64_t>(header.clock_state.system_time);
   }
+  if (header.format_version >= 4) {
+    stream->Write<uint64_t>(header.clock_state.interrupt_time);
+  }
 }
 
 bool ReadSaveStateHeader(ByteStream* stream, SaveStateHeader* header) {
@@ -1391,6 +1396,9 @@ bool ReadSaveStateHeader(ByteStream* stream, SaveStateHeader* header) {
     header->clock_state.tick_count = stream->Read<uint64_t>();
     header->clock_state.system_time = stream->Read<uint64_t>();
     header->has_clock_state = true;
+  }
+  if (header->format_version >= 4) {
+    header->clock_state.interrupt_time = stream->Read<uint64_t>();
   }
   return !stream->has_error();
 }
@@ -1710,9 +1718,10 @@ bool Emulator::RestoreFromFile(const std::filesystem::path& path,
       old_guest_threads.push_back(thread);
     }
   }
-  // Keep the title's mounted content available while reloading its modules and
-  // files for the restore; this is the same title in the same session.
-  kernel_state_->TerminateTitle(false);
+  // Keep the title's mounted content available while reloading its files for
+  // the restore, and preserve its user modules and generated guest code so
+  // restored threads do not stall recompiling functions after loading.
+  kernel_state_->TerminateTitle(false, true);
   for (auto& thread : old_guest_threads) {
     thread->DetachGuestAllocations();
   }
@@ -1813,26 +1822,35 @@ bool Emulator::RestoreFromFile(const std::filesystem::path& path,
   }
   // Rebase the guest clock so the restored title continues from the saved
   // time instead of seeing a jump from process startup / save load delay.
+  uint32_t ts_bundle_ptr = kernel_state_->GetKeTimestampBundle();
+  uint64_t bundle_system_time = 0;
+  uint64_t bundle_interrupt_time = 0;
+  uint32_t bundle_uptime_ms = 0;
+  if (ts_bundle_ptr) {
+    auto* bundle =
+        kernel_state_->memory()
+            ->TranslateVirtual<kernel::X_TIME_STAMP_BUNDLE*>(ts_bundle_ptr);
+    bundle_system_time = xe::load_and_swap<uint64_t>(&bundle->system_time);
+    bundle_interrupt_time =
+        xe::load_and_swap<uint64_t>(&bundle->interrupt_time);
+    bundle_uptime_ms = xe::load_and_swap<uint32_t>(&bundle->tick_count);
+  }
   if (header.format_version >= 3 && header.has_clock_state) {
-    Clock::RestoreGuestClockState(header.clock_state);
-  } else {
+    Clock::GuestClockState clock_state = header.clock_state;
+    if (header.format_version < 4) {
+      // Older saves do not store the interrupt time reference in the header;
+      // recover it from the restored KeTimeStampBundle memory.
+      clock_state.interrupt_time = bundle_interrupt_time;
+    }
+    Clock::RestoreGuestClockState(clock_state);
+  } else if (bundle_system_time) {
     // Older saves do not carry the absolute tick reference; reconstruct it
     // from the restored KeTimeStampBundle (millisecond resolution).
-    uint32_t ts_bundle_ptr = kernel_state_->GetKeTimestampBundle();
-    if (ts_bundle_ptr) {
-      auto* bundle = kernel_state_->memory()
-                         ->TranslateVirtual<kernel::X_TIME_STAMP_BUNDLE*>(
-                             ts_bundle_ptr);
-      uint64_t system_time =
-          xe::load_and_swap<uint64_t>(&bundle->system_time);
-      uint32_t uptime_ms = xe::load_and_swap<uint32_t>(&bundle->tick_count);
-      if (system_time) {
-        Clock::GuestClockState clock_state;
-        clock_state.system_time = system_time;
-        clock_state.tick_count = uint64_t(uptime_ms) * 50000ull;
-        Clock::RestoreGuestClockState(clock_state);
-      }
-    }
+    Clock::GuestClockState clock_state;
+    clock_state.system_time = bundle_system_time;
+    clock_state.tick_count = uint64_t(bundle_uptime_ms) * 50000ull;
+    clock_state.interrupt_time = bundle_interrupt_time;
+    Clock::RestoreGuestClockState(clock_state);
   }
   // Timers can only be armed once the restored memory and objects are final.
   auto timers =
@@ -1856,7 +1874,6 @@ bool Emulator::RestoreFromFile(const std::filesystem::path& path,
 
   restoring_ = false;
   restore_fence_.Signal();
-
   return true;
 }
 

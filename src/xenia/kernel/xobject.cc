@@ -134,27 +134,36 @@ bool XObject::SaveObject(ByteStream* stream) {
   return !stream->has_error();
 }
 
-bool XObject::RestoreObject(ByteStream* stream) {
-  allocated_guest_object_ = stream->Read<uint32_t>() > 0;
-  guest_object_ptr_ = stream->Read<uint32_t>();
-  guest_object_type_ptr_.store(stream->Read<uint32_t>());
-  priority_increment_ = stream->Read<uint32_t>();
-  name_ = stream->Read<std::string>();
+bool XObject::ReadRestoredObjectState(ByteStream* stream,
+                                      RestoredObjectState* out_state) {
+  out_state->allocated_guest_object = stream->Read<uint32_t>() > 0;
+  out_state->guest_object_ptr = stream->Read<uint32_t>();
+  out_state->guest_object_type_ptr = stream->Read<uint32_t>();
+  out_state->priority_increment = stream->Read<uint32_t>();
+  out_state->name = stream->Read<std::string>();
   if (stream->has_error()) {
     return false;
   }
 
   uint32_t handle_count = stream->Read<uint32_t>();
   if (stream->has_error() || handle_count > 65536) {
-    handles_.clear();
+    out_state->handles.clear();
     return false;
   }
-  handles_.resize(handle_count);
+  out_state->handles.resize(handle_count);
   if (handle_count) {
-    stream->Read(handles_.data(), handles_.size() * sizeof(X_HANDLE));
+    stream->Read(out_state->handles.data(),
+                 out_state->handles.size() * sizeof(X_HANDLE));
   }
   if (stream->has_error()) {
-    handles_.clear();
+    out_state->handles.clear();
+    return false;
+  }
+  return true;
+}
+
+bool XObject::ApplyRestoredObjectState(RestoredObjectState&& state) {
+  if (!kernel_state_) {
     return false;
   }
 
@@ -162,12 +171,18 @@ bool XObject::RestoreObject(ByteStream* stream) {
   // a corrupt stream can't leave entries pointing to a partially restored
   // object.
   auto object_table = kernel_state_->object_table();
-  for (X_HANDLE handle : handles_) {
+  for (X_HANDLE handle : state.handles) {
     if (!object_table->CanRestoreHandle(handle)) {
-      handles_.clear();
       return false;
     }
   }
+
+  allocated_guest_object_ = state.allocated_guest_object;
+  guest_object_ptr_ = state.guest_object_ptr;
+  guest_object_type_ptr_.store(state.guest_object_type_ptr);
+  priority_increment_ = state.priority_increment;
+  name_ = std::move(state.name);
+  handles_ = std::move(state.handles);
 
   // Restore our pointer to our handles in the object table.
   size_t restored_handle_count = 0;
@@ -189,7 +204,15 @@ bool XObject::RestoreObject(ByteStream* stream) {
   return true;
 }
 
-void XObject::AbortRestore() {
+bool XObject::RestoreObject(ByteStream* stream) {
+  RestoredObjectState state;
+  if (!ReadRestoredObjectState(stream, &state)) {
+    return false;
+  }
+  return ApplyRestoredObjectState(std::move(state));
+}
+
+void XObject::DetachRestoredObjectState() {
   if (kernel_state_) {
     auto object_table = kernel_state_->object_table();
     if (!name_.empty() && !handles_.empty()) {
@@ -200,6 +223,10 @@ void XObject::AbortRestore() {
     }
   }
   handles_.clear();
+}
+
+void XObject::AbortRestore() {
+  DetachRestoredObjectState();
   Release();
 }
 

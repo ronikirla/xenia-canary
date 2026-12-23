@@ -202,6 +202,12 @@ Clock::GuestClockState Clock::CaptureGuestClockState() {
   uint64_t tick_offset = state.tick_count * guest_system_time_ratio_.first /
                          guest_system_time_ratio_.second;
   state.system_time = guest_system_time_base_ + tick_offset;
+  if (guest_clock_suspend_count_ != 0) {
+    state.interrupt_time = guest_interrupt_time_frozen_;
+  } else {
+    state.interrupt_time =
+        Clock::QueryHostInterruptTime() - guest_interrupt_time_offset_;
+  }
   return state;
 }
 
@@ -219,6 +225,13 @@ void Clock::RestoreGuestClockState(const GuestClockState& state) {
       last_guest_tick_count_ * guest_system_time_ratio_.first /
       guest_system_time_ratio_.second;
   guest_system_time_base_ = state.system_time - tick_offset;
+  // Restore the interrupt time reference as well, so it is consistent with the
+  // restored tick/system time when the emulator is paused and the timestamp
+  // bundle timer reads it.
+  const uint64_t host_interrupt_time = Clock::QueryHostInterruptTime();
+  guest_interrupt_time_frozen_ = state.interrupt_time;
+  guest_interrupt_time_offset_ =
+      host_interrupt_time - guest_interrupt_time_frozen_;
 }
 
 void Clock::SuspendGuestClock() {
@@ -246,6 +259,14 @@ void Clock::ResumeGuestClock() {
     guest_interrupt_time_offset_ =
         Clock::QueryHostInterruptTime() - guest_interrupt_time_frozen_;
   }
+}
+
+bool Clock::IsGuestClockSuspended() {
+  if (cvars::clock_no_scaling) {
+    return false;
+  }
+  std::lock_guard<tick_mutex_type> lock(tick_mutex_);
+  return guest_clock_suspend_count_ != 0;
 }
 
 uint64_t* Clock::GetGuestTickCountPointer() { return &last_guest_tick_count_; }
