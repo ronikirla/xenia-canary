@@ -741,6 +741,9 @@ class CommandProcessor {
   // Set by ResetRingBuffer until the worker thread has dropped the commands of
   // the terminated title.
   std::atomic<bool> abort_ring_buffer_ = false;
+  // Whether this command processor currently holds a guest clock suspension
+  // used to hide host command processing time during frame advance.
+  bool frame_advance_clock_frozen_ = false;
   kernel::object_ref<kernel::XHostThread> worker_thread_;
 
   std::queue<std::function<void()>> pending_fns_;

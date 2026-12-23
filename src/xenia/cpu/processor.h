@@ -124,6 +124,9 @@ class Processor {
   void SetFrameAdvanceActive(bool active) {
     frame_advancing_.store(active, std::memory_order_relaxed);
   }
+  bool is_frame_advance_active() const {
+    return frame_advancing_.load(std::memory_order_relaxed);
+  }
 
   Function* LookupFunction(uint32_t address);
   Module* LookupModule(uint32_t address);

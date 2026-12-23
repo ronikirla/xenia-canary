@@ -434,7 +434,23 @@ void CommandProcessor::WorkerThreadMain() {
     assert_true(read_ptr_index_ != write_ptr_index);
 
     // Execute. Note that we handle wraparound transparently.
-    read_ptr_index_ = ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
+    {
+      // During frame advance, hide host GPU command processing time from the
+      // guest clock so slow processing of a restored frame does not elapse
+      // extra guest frames. Blocking PM4 waits release the clock temporarily
+      // so the vblank they synchronize with can be delivered.
+      const bool freeze_clock =
+          kernel_state_->processor()->is_frame_advance_active();
+      if (freeze_clock) {
+        xe::Clock::SuspendGuestClock();
+        frame_advance_clock_frozen_ = true;
+      }
+      read_ptr_index_ = ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
+      if (frame_advance_clock_frozen_) {
+        xe::Clock::ResumeGuestClock();
+        frame_advance_clock_frozen_ = false;
+      }
+    }
 
     // TODO(benvanik): use reader->Read_update_freq_ and only issue after moving
     //     that many indices.

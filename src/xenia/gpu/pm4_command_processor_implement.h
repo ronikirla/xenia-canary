@@ -761,6 +761,12 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
     matched = MatchValueAndRef(value & mask, ref, wait_info);
 
     if (!matched) {
+      if (frame_advance_clock_frozen_) {
+        // The guest needs time and vblank interrupts to satisfy the wait, so
+        // release the frame-advance clock freeze for the duration.
+        xe::Clock::ResumeGuestClock();
+        frame_advance_clock_frozen_ = false;
+      }
       // Wait.
       if (wait >= 0x100) {
         PrepareForWait();
@@ -786,6 +792,11 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
     }
   } while (!matched);
 
+  if (!frame_advance_clock_frozen_ &&
+      kernel_state_->processor()->is_frame_advance_active()) {
+    xe::Clock::SuspendGuestClock();
+    frame_advance_clock_frozen_ = true;
+  }
   return true;
 }
 XE_NOINLINE
