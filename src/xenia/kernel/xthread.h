@@ -521,11 +521,16 @@ class XThread : public XObject, public cpu::Thread {
   // Moves a running guest thread to a guest safe point before saving. Must be
   // called while the emulator is paused. On failure, out_error describes why.
   bool PrepareSaveState(std::string* out_error);
-  void ClearPreparedSaveState();
+  // If keep_paused is true, threads parked in the save-state safe-point loop
+  // are suspended again as emulator-paused instead of being resumed by
+  // Emulator::Resume.
+  void ClearPreparedSaveState(bool keep_paused = false);
   // Restores guest-visible pointers after the saved memory has been loaded and
   // starts restored host threads according to their restored guest state.
   void FixupRestoredPCRAfterMemoryRestore();
-  void ApplyRestoredSuspendState();
+  // If start_paused is true, the restored host threads stay suspended under
+  // emulator pause (paused_by_emulator) until Emulator::Resume releases them.
+  void ApplyRestoredSuspendState(bool start_paused = false);
   // Resumes the host thread suspended by Emulator::Pause and restores the
   // host/guest suspend count invariant for guest threads.
   void ResumeAfterEmulatorPause();

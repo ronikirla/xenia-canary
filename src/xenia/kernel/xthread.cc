@@ -1176,7 +1176,28 @@ bool XThread::PrepareSaveState(std::string* out_error) {
   return true;
 }
 
-void XThread::ClearPreparedSaveState() {
+void XThread::ClearPreparedSaveState(bool keep_paused) {
+  if (keep_paused && parked_in_save_state_loop_) {
+    parked_in_save_state_loop_ = false;
+    // Stepping to a safe point resumed all host suspensions so the thread
+    // could run to the temporary breakpoint, where it is now parked in the
+    // breakpoint handler. Since the emulator is staying paused, recreate the
+    // guest suspensions plus the emulator pause suspension before releasing
+    // the handler.
+    uint32_t guest_suspend_count = 0;
+    if (guest_thread_ && guest_object()) {
+      guest_suspend_count = guest_object<X_KTHREAD>()->suspend_count;
+    }
+    if (thread_) {
+      for (uint32_t i = 0; i <= guest_suspend_count; ++i) {
+        thread_->Suspend(nullptr);
+      }
+      paused_by_emulator_ = true;
+    }
+    if (emulator() && emulator()->processor()) {
+      emulator()->processor()->ReleaseSaveStatePark(thread_id_);
+    }
+  }
   save_state_parked_ = false;
   save_state_pc_ = 0;
 }
@@ -1209,7 +1230,7 @@ void XThread::FixupRestoredPCRAfterMemoryRestore() {
   pcr->host_stash = reinterpret_cast<uint64_t>(thread_state_->context());
 }
 
-void XThread::ApplyRestoredSuspendState() {
+void XThread::ApplyRestoredSuspendState(bool start_paused) {
   if (!restored_pending_start_) {
     return;
   }
@@ -1219,6 +1240,16 @@ void XThread::ApplyRestoredSuspendState() {
   }
   auto guest_thread = guest_object<X_KTHREAD>();
   uint8_t guest_suspend_count = guest_thread->suspend_count;
+  if (start_paused) {
+    // The host thread was created suspended with a suspend count of 1. Keep
+    // it there as the emulator-pause suspension, adding the restored guest
+    // suspend count on top so ResumeAfterEmulatorPause releases it correctly.
+    for (uint8_t i = 0; i < guest_suspend_count; ++i) {
+      thread_->Suspend(nullptr);
+    }
+    paused_by_emulator_ = true;
+    return;
+  }
   if (guest_suspend_count == 0) {
     thread_->Resume(nullptr);
   } else {

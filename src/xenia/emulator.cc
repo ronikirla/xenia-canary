@@ -1511,6 +1511,7 @@ bool Emulator::SaveToFile(const std::filesystem::path& path,
                             xe::path_to_utf8(path.filename())));
   }
 
+  const bool was_paused = paused_.load();
   Pause();
   kernel_state_->SuspendTimestampUpdates();
 
@@ -1542,12 +1543,14 @@ bool Emulator::SaveToFile(const std::filesystem::path& path,
   if (!threads_prepared) {
     for (auto& thread : guest_threads) {
       if (thread->is_guest_thread()) {
-        thread->ClearPreparedSaveState();
+        thread->ClearPreparedSaveState(was_paused);
       }
     }
     processor_->OnSaveStateFinished();
     kernel_state_->ResumeTimestampUpdates();
-    Resume();
+    if (!was_paused) {
+      Resume();
+    }
     stream->Cancel();
     return fail(prepare_error);
   }
@@ -1582,12 +1585,14 @@ bool Emulator::SaveToFile(const std::filesystem::path& path,
 
   for (auto& thread : guest_threads) {
     if (thread->is_guest_thread()) {
-      thread->ClearPreparedSaveState();
+      thread->ClearPreparedSaveState(was_paused);
     }
   }
   processor_->OnSaveStateFinished();
   kernel_state_->ResumeTimestampUpdates();
-  Resume();
+  if (!was_paused) {
+    Resume();
+  }
 
   if (!ok) {
     stream->Cancel();
@@ -1685,6 +1690,7 @@ bool Emulator::RestoreFromFile(const std::filesystem::path& path,
         "be incomplete until the guest redraws the missing contents.");
   }
 
+  const bool was_paused = paused_.load();
   restoring_ = true;
   Pause();
   // The restored state's guest-side vibration may be inactive even if a motor
@@ -1745,7 +1751,9 @@ bool Emulator::RestoreFromFile(const std::filesystem::path& path,
     memory_->ReleaseTitleAllocations(
         kernel_state_->GetHostThreadGuestAddresses());
     kernel_state_->ResumeTimestampUpdates();
-    Resume();
+    if (!was_paused) {
+      Resume();
+    }
     restoring_ = false;
     restore_fence_.Signal();
     return set_error(std::move(message));
@@ -1834,13 +1842,16 @@ bool Emulator::RestoreFromFile(const std::filesystem::path& path,
   }
   kernel_state_->ResumeTimestampUpdates();
 
-  // Resume the rest of the emulator before starting restored guest threads.
-  Resume();
+  if (!was_paused) {
+    // Resume the rest of the emulator before starting restored guest threads.
+    Resume();
+  }
 
   // Start restored guest threads according to their restored guest suspend
-  // counts.
+  // counts. If the emulator was paused, leave the restored threads parked as
+  // if Emulator::Pause had suspended them so loading does not resume the game.
   for (auto& thread : threads) {
-    thread->ApplyRestoredSuspendState();
+    thread->ApplyRestoredSuspendState(was_paused);
   }
 
   restoring_ = false;
